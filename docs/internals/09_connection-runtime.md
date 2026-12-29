@@ -126,16 +126,19 @@ and new peers keeps text frames and permessage-deflate.
 - **The offer is a URL parameter on purpose.** Browsers cannot set upgrade headers, a tunnel can
   strip `Sec-WebSocket-Extensions`, and released servers echo the first `Sec-WebSocket-Protocol`
   they are offered, so an old server would seem to accept.
-- **Compression stays at the frame level.** One window over a whole connection would mix tokens in
-  HTTP headers with content an attacker can influence, and message sizes would leak them.
+- **Only RPC frames are compressed, never the connection below them.** That would put HTTP headers,
+  which carry tokens, in one window with content an attacker can influence, and message sizes would
+  leak them. RPC frames do share a window with each other: one zstd stream runs for the life of the
+  socket and is flushed after each WebSocket message, as permessage-deflate's context takeover does.
 - **Each app brings its decoder**, since no browser has zstd in `DecompressionStream`. Web and
   desktop use WASM, which decodes for less CPU than the browser's own deflate stream. Both mobile
   apps compile the same C++ (`apps/mobile/modules/t3-zstd`).
   React Native on Android passes binary frames to JavaScript as base64, which costs the JS thread
   several times the decode, so there the module decodes on the socket's own thread and JavaScript
   only sees text.
-- **Parts first, then zstd.** The server splits a frame into parts and compresses each as its own
-  frame; the client decodes, then joins. So one frame still costs a slow link at most a part.
+- **Parts first, then zstd.** The server splits a frame into parts and sends each as its own
+  compressed WebSocket message; the client decodes, then joins. So one message still costs a slow
+  link at most a part.
 - **A stream cannot skip a frame.** A frame that fails to decode ends the socket, and zstd is not
   offered again until the app restarts, so a broken decoder costs one reconnect.
 - **Desktop's own backend stays uncompressed.** It is on the same machine, so it ignores the offer.
