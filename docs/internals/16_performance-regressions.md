@@ -36,9 +36,8 @@ and client-side subscription, prefetch, Ack, and refetch efficiency is enforced 
 whenever changing wire schemas, RPC streaming, compression, config/settings/shell sync, or client
 query/subscription wiring; CI publishes all three measurements in the single PR comment managed by
 [`thread-transfer-report.yml`](../../.github/workflows/thread-transfer-report.yml). The `remote`
-mode measures permessage-deflate, which is what clients get by default; run with
-`T3CODE_WIRE_BENCHMARK_FRAME_CODECS=zstd` (or `deflate`) to measure it with a
-[socket frame codec](./09_connection-runtime.md#socket-frame-codecs) and `compare` the two.
+mode sends [zstd socket frames](./09_connection-runtime.md#compressed-socket-frames), as every
+current client gets.
 
 Core wire invariants:
 

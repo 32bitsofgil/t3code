@@ -7,8 +7,7 @@ import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import {
   decodeSocketFrames,
   SOCKET_FRAME_CODECS_QUERY_PARAM,
-  type SocketFrameCodec,
-  type SocketFrameDecoder,
+  SOCKET_ZSTD_CODEC,
 } from "@t3tools/shared/socketFrameCodec";
 import {
   joinSocketFrameParts,
@@ -23,7 +22,7 @@ import * as RpcClient from "effect/rpc/RpcClient";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as Socket from "effect/socket/Socket";
 
-import { nodeSocketFrameDecoders } from "../testkit/SocketFrameDecoders.ts";
+import { openNodeZstdDecoder } from "../testkit/SocketFrameDecoders.ts";
 
 export class TransferHttpRequestError extends Schema.TaggedError<TransferHttpRequestError>()(
   "TransferHttpRequestError",
@@ -533,14 +532,14 @@ function makeWebSocketTransferRecorder(options?: {
 
 function withSocketOptIns(
   url: string,
-  optIns: { readonly frameParts: boolean; readonly frameCodecs: ReadonlyArray<SocketFrameCodec> },
+  optIns: { readonly frameParts: boolean; readonly zstdFrames: boolean },
 ): string {
   const parsed = new URL(url);
   if (optIns.frameParts && !parsed.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM)) {
     parsed.searchParams.set(SOCKET_FRAME_PARTS_QUERY_PARAM, "1");
   }
-  if (optIns.frameCodecs.length > 0) {
-    parsed.searchParams.set(SOCKET_FRAME_CODECS_QUERY_PARAM, optIns.frameCodecs.join(","));
+  if (optIns.zstdFrames) {
+    parsed.searchParams.set(SOCKET_FRAME_CODECS_QUERY_PARAM, SOCKET_ZSTD_CODEC);
   }
   return parsed.toString();
 }
@@ -550,38 +549,36 @@ function layerCountingWsRpcProtocol(input: {
   readonly cookie: string;
   readonly recorder: WebSocketTransferRecorder;
   readonly frameParts?: boolean;
-  readonly frameCodecs?: ReadonlyArray<SocketFrameCodec>;
+  readonly zstdFrames?: boolean;
 }) {
   const frameParts = input.frameParts === true;
-  const frameCodecs = input.frameCodecs ?? [];
-  const socketUrl = withSocketOptIns(input.url, { frameParts, frameCodecs });
+  const zstdFrames = input.zstdFrames === true;
+  const socketUrl = withSocketOptIns(input.url, { frameParts, zstdFrames });
   const layerWebSocketConstructor = Layer.succeed(Socket.WebSocketConstructor, (url, protocols) =>
     input.recorder.connect(url, protocols as string | string[] | undefined, input.cookie),
   );
   const baseSocketLayer = Socket.layerWebSocket(socketUrl, { openTimeout: "10 seconds" }).pipe(
     Layer.provide(layerWebSocketConstructor),
   );
-  const countingDecoder = (make: () => SocketFrameDecoder) => (): SocketFrameDecoder => {
-    const decoder = make();
+  const openCountingDecoder = () => {
+    const decoder = openNodeZstdDecoder();
     return {
-      decode: async (frame) => {
-        const text = await decoder.decode(frame);
+      decode: (frame: Uint8Array) => {
+        const text = decoder.decode(frame);
         input.recorder.recordDecodedFrame(Buffer.byteLength(text));
         return text;
       },
       close: decoder.close,
     };
   };
-  const frameDecoders = {
-    zstd: countingDecoder(nodeSocketFrameDecoders.zstd),
-    deflate: countingDecoder(nodeSocketFrameDecoders.deflate),
-  };
   const framed = (socket: Socket.Socket) => {
-    const decoded = frameCodecs.length > 0 ? decodeSocketFrames(socket, frameDecoders) : socket;
+    const decoded = zstdFrames
+      ? decodeSocketFrames(socket, openCountingDecoder, () => undefined)
+      : socket;
     return frameParts ? joinSocketFrameParts(decoded) : decoded;
   };
   const socketLayer =
-    frameParts || frameCodecs.length > 0
+    frameParts || zstdFrames
       ? Layer.effect(Socket.Socket, Effect.map(Effect.service(Socket.Socket), framed)).pipe(
           Layer.provide(baseSocketLayer),
         )
@@ -608,7 +605,7 @@ export const openMeasuredWsClient = Effect.fn("TransferBudget.openMeasuredWsClie
     readonly cookie: string;
     readonly perMessageDeflate?: boolean;
     readonly frameParts?: boolean;
-    readonly frameCodecs?: ReadonlyArray<SocketFrameCodec>;
+    readonly zstdFrames?: boolean;
     readonly headers?: Readonly<Record<string, string>>;
   }) {
     const recorder = makeWebSocketTransferRecorder({
@@ -625,7 +622,7 @@ export const openMeasuredWsClient = Effect.fn("TransferBudget.openMeasuredWsClie
         cookie: input.cookie,
         recorder,
         ...(input.frameParts !== undefined ? { frameParts: input.frameParts } : {}),
-        ...(input.frameCodecs !== undefined ? { frameCodecs: input.frameCodecs } : {}),
+        ...(input.zstdFrames !== undefined ? { zstdFrames: input.zstdFrames } : {}),
       }),
       scope,
     );

@@ -120,15 +120,14 @@ import * as Socket from "effect/socket/Socket";
 import {
   decodeSocketFrames,
   SOCKET_FRAME_CODECS_QUERY_PARAM,
-  type SocketFrameCodec,
-  socketFrameCodecAccepted,
+  SOCKET_ZSTD_ACCEPTED,
 } from "@t3tools/shared/socketFrameCodec";
 import {
   joinSocketFrameParts,
   SOCKET_FRAME_PART_BYTES,
   SOCKET_FRAME_PARTS_QUERY_PARAM,
 } from "@t3tools/shared/socketFrameParts";
-import { nodeSocketFrameDecoders } from "../testkit/SocketFrameDecoders.ts";
+import { openNodeZstdDecoder } from "../testkit/SocketFrameDecoders.ts";
 import { SERVER_WEBSOCKET_OPTIONS } from "./socketFrameCodec.ts";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -1740,17 +1739,21 @@ it.live.each([
   }).pipe(Effect.scoped),
 );
 
-// Pings over one plain and one compressed socket each time it reads a line.
+// Pings over a plain, a deflated and a zstd socket each time it reads a line.
 const PING_CLIENT = `
 import { WebSocket } from "@effect/platform-node/NodeWS";
-const open = (perMessageDeflate) => new Promise((resolve, reject) => {
-  const socket = new WebSocket(process.argv[1], { perMessageDeflate });
+const open = (perMessageDeflate, query = "") => new Promise((resolve, reject) => {
+  const socket = new WebSocket(process.argv[1] + query, { perMessageDeflate });
   socket.once("open", () => resolve(socket));
   socket.once("error", reject);
 });
-Promise.all([open(false), open(true)]).then((sockets) => {
+Promise.all([open(false), open(true), open(false, "&frameCodecs=zstd")]).then((sockets) => {
   const ping = () => sockets.forEach((socket) => {
-    socket.once("message", () => console.log(socket.extensions || "plain"));
+    const onMessage = (data, binary) => {
+      if (String(data).startsWith("\\u001f")) return socket.once("message", onMessage);
+      console.log(socket.extensions || (binary ? "zstd" : "plain"));
+    };
+    socket.once("message", onMessage);
     socket.send('{"_tag":"Ping"}');
   });
   process.stdin.on("data", ping);
@@ -1780,8 +1783,8 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       client.stdout.on("data", (chunk) =>
         Queue.offerAllUnsafe(pongs, String(chunk).trim().split("\n")),
       );
-      const takePongs = Queue.takeN(pongs, 2).pipe(Effect.map((names) => names.toSorted()));
-      assert.deepEqual(yield* takePongs, ["permessage-deflate", "plain"]);
+      const takePongs = Queue.takeN(pongs, 3).pipe(Effect.map((names) => names.toSorted()));
+      assert.deepEqual(yield* takePongs, ["permessage-deflate", "plain", "zstd"]);
 
       yield* Effect.acquireRelease(
         Effect.sync(() => {
@@ -1800,40 +1803,37 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
       );
       client.stdin.write("\n");
       const blocked = yield* takePongs.pipe(Effect.timeoutOption("2 seconds"));
-      assert.deepEqual(Option.getOrUndefined(blocked), ["permessage-deflate", "plain"]);
+      assert.deepEqual(Option.getOrUndefined(blocked), ["permessage-deflate", "plain", "zstd"]);
     }).pipe(Effect.scoped),
 );
 
-const FrameCodecRpcs = RpcGroup.make(Rpc.make("frameCodecText", { success: Schema.String }));
+const ZstdFrameRpcs = RpcGroup.make(Rpc.make("zstdFrameText", { success: Schema.String }));
 // Several frame parts of text that barely compresses.
-const frameCodecText = Array.from({ length: 40_000 }, (_, index) =>
+const zstdFrameText = Array.from({ length: 40_000 }, (_, index) =>
   (Math.imul(index + 1, 2654435761) >>> 0).toString(36),
 ).join("é");
 
 it.live.each([
-  { client: "an old client", extension: true, codec: undefined },
-  { client: "zstd", offer: "zstd", extension: true, codec: "zstd" },
-  { client: "zstd behind a tunnel", offer: "zstd,deflate", extension: false, codec: "zstd" },
-  // What a new client sees from a server that ignored its offer.
-  { client: "deflate", offer: "deflate", extension: true },
-  { client: "deflate behind a tunnel", offer: "deflate", extension: false, codec: "deflate" },
-  { client: "desktop's own backend", offer: "zstd,deflate", extension: true, desktop: true },
+  { client: "an old client", extension: true, zstd: false },
+  { client: "a client that offers zstd", offer: "zstd", extension: true, zstd: true },
+  { client: "zstd behind a tunnel", offer: "br,zstd", extension: false, zstd: true },
+  { client: "desktop's own backend", offer: "zstd", extension: true, desktop: true, zstd: false },
 ] satisfies ReadonlyArray<{
   readonly client: string;
   readonly offer?: string;
   /** False stands for a tunnel whose edge removes the extension offer. */
   readonly extension: boolean;
-  readonly codec?: SocketFrameCodec | undefined;
   readonly desktop?: boolean;
-}>)("frame codec for $client: $codec", ({ offer, extension, codec, desktop = false }) =>
+  readonly zstd: boolean;
+}>)("zstd frames for $client: $zstd", ({ offer, extension, desktop = false, zstd }) =>
   Effect.gen(function* () {
     const url = new URL(
       yield* serveWsRoute(
         desktop ? "desktop-bootstrap" : "one-time-token",
         Ws.makeWsRoute(() =>
-          RpcServer.make(FrameCodecRpcs, WS_RPC_SERVER_OPTIONS).pipe(
+          RpcServer.make(ZstdFrameRpcs, WS_RPC_SERVER_OPTIONS).pipe(
             Effect.provide(
-              FrameCodecRpcs.toLayer({ frameCodecText: () => Effect.succeed(frameCodecText) }),
+              ZstdFrameRpcs.toLayer({ zstdFrameText: () => Effect.succeed(zstdFrameText) }),
             ),
           ),
         ),
@@ -1851,7 +1851,7 @@ it.live.each([
     const layerSocket = Layer.effect(
       Socket.Socket,
       Effect.map(Effect.service(Socket.Socket), (socket) =>
-        joinSocketFrameParts(decodeSocketFrames(socket, nodeSocketFrameDecoders)),
+        joinSocketFrameParts(decodeSocketFrames(socket, openNodeZstdDecoder, () => undefined)),
       ),
     ).pipe(
       Layer.provide(Socket.layerWebSocket(url.toString())),
@@ -1881,23 +1881,23 @@ it.live.each([
         Layer.provide(RpcSerialization.layerJson),
       ),
     );
-    const client = yield* RpcClient.make(FrameCodecRpcs).pipe(Effect.provide(protocol));
+    const client = yield* RpcClient.make(ZstdFrameRpcs).pipe(Effect.provide(protocol));
 
-    assert.strictEqual(yield* client.frameCodecText(), frameCodecText);
-    // The extension stays for the frames the client sends, whatever the codec.
+    assert.strictEqual(yield* client.zstdFrameText(), zstdFrameText);
+    // The extension stays for the frames the client sends.
     const extensionNegotiated = extension && !desktop;
     assert.strictEqual(negotiated, extensionNegotiated ? "permessage-deflate" : "");
-    const parts = Math.ceil(Buffer.byteLength(frameCodecText) / SOCKET_FRAME_PART_BYTES);
+    const parts = Math.ceil(Buffer.byteLength(zstdFrameText) / SOCKET_FRAME_PART_BYTES);
     assert.isAtLeast(frames.length, parts);
-    if (codec === undefined) {
+    if (!zstd) {
       assert.isTrue(frames.every((frame) => !frame.binary));
       assert.isTrue(frames.every((frame) => frame.deflated === extensionNegotiated));
       return;
     }
-    assert.strictEqual(accepted, socketFrameCodecAccepted(codec));
+    assert.strictEqual(accepted, SOCKET_ZSTD_ACCEPTED);
     assert.isTrue(frames.slice(1).every((frame) => frame.binary));
-    // A codec's frames are never compressed a second time.
-    assert.isTrue(frames.every((frame) => !frame.deflated));
+    // zstd frames are never compressed a second time.
+    assert.isTrue(frames.slice(1).every((frame) => !frame.deflated));
     assert.isAtMost(Math.max(...frames.map((frame) => frame.bytes)), SOCKET_FRAME_PART_BYTES + 32);
   }).pipe(Effect.scoped),
 );

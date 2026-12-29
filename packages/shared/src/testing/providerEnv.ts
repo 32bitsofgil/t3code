@@ -13,8 +13,6 @@ const KEPT_ENV = new Set([
   "T3CODE_WIRE_BENCHMARK_RESULT_PATH",
   "T3CODE_CLIENT_WIRE_BENCHMARK_REPORT_PATH",
   "T3CODE_CLIENT_WIRE_BENCHMARK_RESULT_PATH",
-  // Opt-in: runs the wire benchmark's remote mode with a socket frame codec.
-  "T3CODE_WIRE_BENCHMARK_FRAME_CODECS",
   // Opt-in: points the HtmlRender tests at a headless browser, which they skip without.
   "T3CODE_TEST_HEADLESS_SHELL",
 ]);

@@ -116,26 +116,23 @@ active connections stay manageable without extending the credential's lifetime.
 - Durable subscriptions follow replacement sessions automatically. Reconnection never auto-replays
   mutations—retry and idempotency belong to each operation.
 
-## Socket frame codecs
+## Compressed socket frames
 
-With the Labs "Compact sync" switch on, a client lists the stream codecs it can decode on its
-socket URL and the server may compress every frame it sends with one of them
-([`socketFrameCodec.ts`](../../packages/shared/src/socketFrameCodec.ts)). permessage-deflate
-stays the default because it costs a client nothing; the codecs cover what it cannot.
+A client whose platform has a zstd decoder offers it on the socket URL, and the server then sends
+every RPC frame as binary zstd
+([`socketFrameCodec.ts`](../../packages/shared/src/socketFrameCodec.ts)). Any other pairing of old
+and new peers keeps text frames and permessage-deflate.
 
-- **Some paths lose the extension.** The Nitro Android socket is built without zlib, and a
-  cloudflared quick tunnel was measured dropping the extension offer at Cloudflare's edge, so a
-  T3 Connect socket may carry raw JSON. A codec inside binary frames survives both. The server
-  uses its `deflate` codec only on an upgrade that arrived without the offer: where the extension
-  works, every client already inflates it natively.
-- **zstd pays only where it is decoded natively.** One zstd context per socket sends about a fifth
-  fewer bytes than permessage-deflate for less server CPU, at 3 MiB a socket instead of 0.3. A
-  JavaScript decoder on Hermes costs more time than the bytes save, so a client offers `zstd` only
-  when its platform provides a
-  [`SocketZstdDecoder`](../../packages/client-runtime/src/rpc/socketFrameDecoders.ts). Browsers have
-  no zstd in `DecompressionStream`, so web and desktop offer `deflate`.
-- **Parts first, then the codec.** The server splits a frame into parts and compresses each part
-  as its own frame; the client decodes, then joins. One frame therefore still costs a slow link at
-  most a part, and one compression or decode call never handles more than a part.
-- **A stream cannot skip a frame.** A frame that fails to decode ends the socket, and its codec is
-  not offered again until the app restarts, so a broken decoder costs one reconnect.
+- **The offer is a URL parameter on purpose.** Browsers cannot set upgrade headers, a tunnel can
+  strip `Sec-WebSocket-Extensions`, and released servers echo the first `Sec-WebSocket-Protocol`
+  they are offered, so an old server would seem to accept.
+- **Compression stays at the frame level.** One window over a whole connection would mix tokens in
+  HTTP headers with content an attacker can influence, and message sizes would leak them.
+- **Each app brings its decoder**, since no browser has zstd in `DecompressionStream`. Web and
+  desktop use WASM, which decodes for less CPU than the browser's own deflate stream. Both mobile
+  apps compile the same C++ (`apps/mobile/modules/t3-zstd`).
+- **Parts first, then zstd.** The server splits a frame into parts and compresses each as its own
+  frame; the client decodes, then joins. So one frame still costs a slow link at most a part.
+- **A stream cannot skip a frame.** A frame that fails to decode ends the socket, and zstd is not
+  offered again until the app restarts, so a broken decoder costs one reconnect.
+- **Desktop's own backend stays uncompressed.** It is on the same machine, so it ignores the offer.

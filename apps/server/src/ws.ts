@@ -284,11 +284,7 @@ import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
 import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
-import {
-  encodeSocketFrames,
-  offersPerMessageDeflate,
-  selectSocketFrameCodec,
-} from "./socketFrameCodec.ts";
+import { encodeSocketFrames } from "./socketFrameCodec.ts";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as DeviceService from "./device/DeviceService.ts";
@@ -375,7 +371,7 @@ import * as SourceControlRateLimit from "@t3tools/source-control-core/server/Sou
 import { isNetworkPath } from "@t3tools/shared/path";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import {
-  parseSocketFrameCodecs,
+  offersSocketZstd,
   SOCKET_FRAME_CODECS_QUERY_PARAM,
 } from "@t3tools/shared/socketFrameCodec";
 import {
@@ -5234,19 +5230,13 @@ export const makeWsRoute = <E, R>(
       );
       // Desktop bootstrap sessions connect to their own backend, including same-machine WSL,
       // and stay uncompressed.
-      const upgradeHeaders = NodeHttpServerRequest.toIncomingMessage(request).headers;
-      const frameCodec =
-        session.subject === "desktop-bootstrap"
-          ? undefined
-          : selectSocketFrameCodec({
-              offered: parseSocketFrameCodecs(
-                url.value.searchParams.get(SOCKET_FRAME_CODECS_QUERY_PARAM),
-              ),
-              extensionOffered: offersPerMessageDeflate(upgradeHeaders["sec-websocket-extensions"]),
-            });
-      if (session.subject === "desktop-bootstrap") {
-        delete upgradeHeaders["sec-websocket-extensions"];
+      const uncompressed = session.subject === "desktop-bootstrap";
+      if (uncompressed) {
+        delete NodeHttpServerRequest.toIncomingMessage(request).headers["sec-websocket-extensions"];
       }
+      const zstdFrames =
+        !uncompressed &&
+        offersSocketZstd(url.value.searchParams.get(SOCKET_FRAME_CODECS_QUERY_PARAM));
       const clientAnalyticsProps = readClientAnalyticsProps(request);
       yield* analytics.watchOwners(readClientOwners(request), "client");
       const ackWindow = parseSocketAckWindow(
@@ -5304,8 +5294,7 @@ export const makeWsRoute = <E, R>(
               // Parts are split from the text and then compressed one by one, so a part still
               // bounds what one frame costs a slow link and what one compression call costs.
               value: Effect.map(request.upgrade, (upgraded) => {
-                const socket =
-                  frameCodec === undefined ? upgraded : encodeSocketFrames(upgraded, frameCodec);
+                const socket = zstdFrames ? encodeSocketFrames(upgraded) : upgraded;
                 return withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket);
               }),
             },

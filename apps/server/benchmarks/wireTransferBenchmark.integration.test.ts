@@ -79,7 +79,6 @@ import {
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Clock from "effect/Clock";
-import { parseSocketFrameCodecs } from "@t3tools/shared/socketFrameCodec";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -896,19 +895,10 @@ const collectUntil = Effect.fn("wireBench.collectUntil")(function* <T>(
   }
 });
 
-// The socket's opt-ins ride on its URL. `frameParts` is what every client sends. `frameCodecs` is
-// the Labs "Compact sync" stream codec, off by default, so the gated run leaves it out: run with
-// T3CODE_WIRE_BENCHMARK_FRAME_CODECS=zstd (or deflate) to measure the remote mode with it.
-const CLIENT_SOCKET_FRAME_CODECS = Config.String("T3CODE_WIRE_BENCHMARK_FRAME_CODECS").pipe(
-  Config.withDefault(""),
-  Config.map(parseSocketFrameCodecs),
-);
-
 const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
   mode: WireTransportMode,
 ) {
   const remote = mode === "remote";
-  const frameCodecs = remote ? yield* CLIENT_SOCKET_FRAME_CODECS : [];
   const acceptEncoding = remote ? "zstd, gzip" : "identity";
   const sessionSubject = remote ? "cloud-connect" : "desktop-bootstrap";
 
@@ -1162,7 +1152,7 @@ const runModeBenchmark = Effect.fn("wireBench.runModeBenchmark")(function* (
           cookie: "",
           perMessageDeflate: remote,
           frameParts: true,
-          frameCodecs,
+          zstdFrames: remote,
         }).pipe(
           Effect.tap((socket) =>
             Effect.sync(() => {

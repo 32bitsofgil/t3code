@@ -1,47 +1,37 @@
 import * as NodeZlib from "node:zlib";
 
-import {
-  SOCKET_FRAME_LENGTH_BYTES,
-  SOCKET_ZSTD_WINDOW_LOG_MAX,
-  type SocketFrameDecoder,
-  type SocketFrameDecoders,
-} from "@t3tools/shared/socketFrameCodec";
+import type { SocketFrameDecoder } from "@t3tools/shared/socketFrameCodec";
 
-const makeDecoder = (stream: NodeZlib.ZstdDecompress | NodeZlib.InflateRaw): SocketFrameDecoder => {
-  let output: Array<Buffer> = [];
-  let streamError: Error | undefined;
-  stream.on("data", (chunk: Buffer) => output.push(chunk));
-  stream.on("error", (error) => {
-    streamError ??= error;
-  });
-  return {
-    decode: (frame) =>
-      new Promise((resolve, reject) => {
-        stream.write(frame, (error) => {
-          const bytes = Buffer.concat(output);
-          output = [];
-          const failure = error ?? streamError;
-          if (failure) return reject(failure);
-          if (
-            bytes.length < SOCKET_FRAME_LENGTH_BYTES ||
-            bytes.readUInt32LE(0) !== bytes.length - SOCKET_FRAME_LENGTH_BYTES
-          ) {
-            return reject(new Error("Socket frame does not hold exactly one message"));
-          }
-          resolve(bytes.toString("utf8", SOCKET_FRAME_LENGTH_BYTES));
-        });
-      }),
-    close: () => stream.destroy(),
+/** Decodes a server's zstd socket frames with Node's zlib, standing in for a client. */
+export function openNodeZstdDecoder(): SocketFrameDecoder {
+  const stream = NodeZlib.createZstdDecompress() as NodeZlib.ZstdDecompress & {
+    readonly _handle: { writeSync(...args: ReadonlyArray<unknown>): void };
+    readonly _writeState: Uint32Array;
   };
-};
-
-/** Reference decoders for both socket frame codecs, standing in for a phone or a browser. */
-export const nodeSocketFrameDecoders = {
-  zstd: () =>
-    makeDecoder(
-      NodeZlib.createZstdDecompress({
-        params: { [NodeZlib.constants.ZSTD_d_windowLogMax]: SOCKET_ZSTD_WINDOW_LOG_MAX },
-      }),
-    ),
-  deflate: () => makeDecoder(NodeZlib.createInflateRaw()),
-} satisfies SocketFrameDecoders;
+  stream.on("error", () => undefined);
+  const chunk = Buffer.allocUnsafe(64 * 1024);
+  return {
+    decode: (frame) => {
+      const output: Array<Buffer> = [];
+      let inputLeft = frame.length;
+      let outputLeft: number;
+      do {
+        stream._handle.writeSync(
+          NodeZlib.constants.ZSTD_e_continue,
+          frame,
+          frame.length - inputLeft,
+          inputLeft,
+          chunk,
+          0,
+          chunk.length,
+        );
+        if (stream.destroyed) throw stream.errored ?? new Error("zstd stream failed");
+        outputLeft = stream._writeState[0]!;
+        inputLeft = stream._writeState[1]!;
+        output.push(Buffer.from(chunk.subarray(0, chunk.length - outputLeft)));
+      } while (outputLeft === 0);
+      return Buffer.concat(output).toString();
+    },
+    close: () => void stream.destroy(),
+  };
+}

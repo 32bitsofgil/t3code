@@ -1,9 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import {
-  decodeSocketFrames,
-  type SocketFrameCodec,
-  socketFrameCodecAccepted,
-} from "@t3tools/shared/socketFrameCodec";
+import { decodeSocketFrames, SOCKET_ZSTD_ACCEPTED } from "@t3tools/shared/socketFrameCodec";
 import {
   joinSocketFrameParts,
   SOCKET_FRAME_PART_BYTES,
@@ -15,12 +11,8 @@ import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
 import * as Socket from "effect/socket/Socket";
 
-import { nodeSocketFrameDecoders } from "../testkit/SocketFrameDecoders.ts";
-import {
-  encodeSocketFrames,
-  offersPerMessageDeflate,
-  selectSocketFrameCodec,
-} from "./socketFrameCodec.ts";
+import { openNodeZstdDecoder } from "../testkit/SocketFrameDecoders.ts";
+import { encodeSocketFrames } from "./socketFrameCodec.ts";
 
 type Written = string | Uint8Array | Socket.CloseEvent;
 
@@ -59,8 +51,9 @@ const readBack = (written: ReadonlyArray<Written>) =>
       }),
       writer: Effect.never,
     });
-    const { pull } = yield* joinSocketFrameParts(decodeSocketFrames(wire, nodeSocketFrameDecoders))
-      .reader;
+    const { pull } = yield* joinSocketFrameParts(
+      decodeSocketFrames(wire, openNodeZstdDecoder, () => undefined),
+    ).reader;
     const frames: Array<string | Uint8Array> = [];
     yield* Effect.forever(Effect.map(pull, (batch) => void frames.push(...batch))).pipe(
       Effect.catchReason("SocketError", "SocketCloseError", () => Effect.void),
@@ -80,29 +73,28 @@ const noisyText = (length: number) => {
 };
 
 describe("socketFrameCodec", () => {
-  it.effect.each(["zstd", "deflate"] as const)(
-    "%s frames split into parts decode back to the messages, one bounded frame per part",
-    (codec) =>
-      Effect.gen(function* () {
-        const { socket, written } = makeSink();
-        const writer = yield* splitLargeSocketFrames(encodeSocketFrames(socket, codec)).writer;
-        const large = JSON.stringify({ text: noisyText(5 * SOCKET_FRAME_PART_BYTES) });
-        const small = '{"_tag":"Pong"}x';
-        // Concurrent writers must not interleave inside the shared context.
-        yield* Effect.all(
-          [writer.write(small), writer.write(large), writer.writeAll([small, large])],
-          { concurrency: "unbounded" },
-        );
+  it.effect("frames split into parts decode back to the messages, one bounded frame per part", () =>
+    Effect.gen(function* () {
+      const { socket, written } = makeSink();
+      const writer = yield* splitLargeSocketFrames(encodeSocketFrames(socket)).writer;
+      const large = JSON.stringify({ text: noisyText(5 * SOCKET_FRAME_PART_BYTES) });
+      const small = '{"_tag":"Pong"}x';
+      // Small frames compress on this thread and large ones on the pool; both share one context,
+      // which concurrent writers must not interleave.
+      yield* Effect.all(
+        [writer.write(small), writer.write(large), writer.writeAll([small, large])],
+        { concurrency: "unbounded" },
+      );
 
-        assert.strictEqual(written[0], socketFrameCodecAccepted(codec));
-        const frames = written.slice(1);
-        assert.isTrue(frames.every((frame) => frame instanceof Uint8Array));
-        const largest = Math.max(...frames.map((frame) => (frame as Uint8Array).byteLength));
-        assert.isAtMost(largest, SOCKET_FRAME_PART_BYTES + 32);
-        const parts = Math.ceil(Buffer.byteLength(large) / SOCKET_FRAME_PART_BYTES);
-        assert.strictEqual(frames.length, 2 * (1 + parts));
-        assert.deepStrictEqual(yield* readBack(written), [small, large, small, large]);
-      }).pipe(Effect.scoped),
+      assert.strictEqual(written[0], SOCKET_ZSTD_ACCEPTED);
+      const frames = written.slice(1);
+      assert.isTrue(frames.every((frame) => frame instanceof Uint8Array));
+      const largest = Math.max(...frames.map((frame) => (frame as Uint8Array).byteLength));
+      assert.isAtMost(largest, SOCKET_FRAME_PART_BYTES + 32);
+      const parts = Math.ceil(Buffer.byteLength(large) / SOCKET_FRAME_PART_BYTES);
+      assert.strictEqual(frames.length, 2 * (1 + parts));
+      assert.deepStrictEqual(yield* readBack(written), [small, large, small, large]);
+    }).pipe(Effect.scoped),
   );
 
   it.effect("frees the context with the socket and fails later writes instead of hanging", () =>
@@ -115,9 +107,7 @@ describe("socketFrameCodec", () => {
             ),
       );
       const scope = yield* Scope.make();
-      const writer = yield* encodeSocketFrames(failing.socket, "zstd").writer.pipe(
-        Scope.provide(scope),
-      );
+      const writer = yield* encodeSocketFrames(failing.socket).writer.pipe(Scope.provide(scope));
       assert.isTrue(Exit.isFailure(yield* Effect.exit(writer.write("first"))));
       // A write in flight when the socket closes settles either way.
       const inFlight = yield* Effect.forkChild(Effect.exit(writer.write("second")));
@@ -128,16 +118,4 @@ describe("socketFrameCodec", () => {
       assert.include(String(late.reason.cause), "ERR_STREAM_DESTROYED");
     }),
   );
-
-  it("picks zstd when offered and deflate only where the extension was not offered", () => {
-    const pick = (offered: ReadonlyArray<SocketFrameCodec>, extensions: string | undefined) =>
-      selectSocketFrameCodec({ offered, extensionOffered: offersPerMessageDeflate(extensions) });
-    const browser = "permessage-deflate; client_max_window_bits";
-    assert.strictEqual(pick([], browser), undefined);
-    assert.strictEqual(pick(["zstd"], browser), "zstd");
-    assert.strictEqual(pick(["zstd", "deflate"], undefined), "zstd");
-    assert.strictEqual(pick(["deflate"], browser), undefined);
-    assert.strictEqual(pick(["deflate"], "x-webkit-deflate-frame"), "deflate");
-    assert.strictEqual(pick(["deflate"], undefined), "deflate");
-  });
 });

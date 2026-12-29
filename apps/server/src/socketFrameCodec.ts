@@ -1,93 +1,45 @@
 import * as NodeZlib from "node:zlib";
 
 import * as NodeWS from "@effect/platform-node/NodeWS";
-import {
-  isSocketFrameCodecAccepted,
-  type SocketFrameCodec,
-  SOCKET_FRAME_LENGTH_BYTES,
-  socketFrameCodecAccepted,
-} from "@t3tools/shared/socketFrameCodec";
+import { SOCKET_ZSTD_ACCEPTED } from "@t3tools/shared/socketFrameCodec";
 import * as Effect from "effect/Effect";
 import * as Semaphore from "effect/Semaphore";
 import * as Socket from "effect/socket/Socket";
 
-const {
-  ZSTD_c_chainLog,
-  ZSTD_c_compressionLevel,
-  ZSTD_c_hashLog,
-  ZSTD_c_windowLog,
-  ZSTD_e_flush,
-  Z_SYNC_FLUSH,
-} = NodeZlib.constants;
+const { ZSTD_c_compressionLevel, ZSTD_c_windowLog, ZSTD_e_flush } = NodeZlib.constants;
 
-// Level 5 with a 1 MiB window and match tables half the level's default: 3.0 MiB per socket,
-// against 0.3 MiB for permessage-deflate. The level's defaults (2 MiB window) hold 5.2 MiB for
-// 0.9% fewer bytes, and a 128 KiB window still holds 3.4 MiB for 13% more.
-const ZSTD_PARAMS = {
-  [ZSTD_c_compressionLevel]: 5,
-  [ZSTD_c_windowLog]: 20,
-  [ZSTD_c_hashLog]: 18,
-  [ZSTD_c_chainLog]: 17,
-};
+// Level 3 costs under a third of permessage-deflate's CPU. Level 5 saves about 2 more points of
+// size for twice the CPU, and the level's own 2 MiB window under 1 point for 1 MiB more a socket.
+const ZSTD_PARAMS = { [ZSTD_c_compressionLevel]: 3, [ZSTD_c_windowLog]: 20 };
 
-// A frame part compresses to at most its own size plus a few bytes, so one output buffer holds
-// any part and a message costs one trip to the thread pool.
+// A frame part compresses to at most its own size plus a few bytes, so one chunk holds any part.
 const OUTPUT_CHUNK_BYTES = 64 * 1024;
 
-const zstdAvailable = typeof NodeZlib.createZstdCompress === "function";
+// File system calls can occupy every libuv thread, and a pong must not wait for them (the ws patch
+// does the same for permessage-deflate). Compressing this much takes about 20 microseconds.
+const SYNC_MAX_BYTES = 4 * 1024;
 
-/**
- * zstd whenever the client can decode it. The deflate stream only stands in for permessage-deflate
- * on an upgrade that arrived without the extension offer, as one through a cloudflared tunnel was
- * measured to: where the extension works, every client inflates it natively.
- */
-export function selectSocketFrameCodec(input: {
-  readonly offered: ReadonlyArray<SocketFrameCodec>;
-  readonly extensionOffered: boolean;
-}): SocketFrameCodec | undefined {
-  if (zstdAvailable && input.offered.includes("zstd")) return "zstd";
-  if (!input.extensionOffered && input.offered.includes("deflate")) return "deflate";
-  return undefined;
-}
-
-export const offersPerMessageDeflate = (extensions: string | undefined): boolean =>
-  extensions !== undefined &&
-  extensions.split(",").some((offer) => offer.split(";")[0]!.trim() === "permessage-deflate");
-
-// What a codec compressed, so the socket can tell it from a frame permessage-deflate should take.
-const encodedFrames = new WeakSet<Uint8Array>();
+// Marks codec output, so the socket can tell it from a frame permessage-deflate should take.
+const zstdFrames = new WeakSet<Uint8Array>();
 
 type SendData = Parameters<NodeWS.WebSocket["send"]>[0];
 type SendCallback = (error?: Error) => void;
-interface SendOptions {
-  readonly mask?: boolean | undefined;
-  readonly binary?: boolean | undefined;
-  readonly compress?: boolean | undefined;
-  readonly fin?: boolean | undefined;
-}
+type SendOptions = Exclude<Parameters<NodeWS.WebSocket["send"]>[1], SendCallback | undefined>;
 
 /**
- * The server's WebSocket. A frame codec's frames go around permessage-deflate, so a socket with
- * both never compresses twice and keeps the extension for the frames its client sends.
+ * Sends zstd frames around permessage-deflate. Nothing is compressed twice, and the extension
+ * stays for the frames the client sends.
  */
-class FrameCodecWebSocket extends NodeWS.WebSocket {
+class ServerWebSocket extends NodeWS.WebSocket {
   override send(data: SendData, cb?: SendCallback): void;
   override send(data: SendData, options: SendOptions, cb?: SendCallback): void;
-  override send(
-    data: SendData,
-    optionsOrCallback?: SendOptions | SendCallback,
-    cb?: SendCallback,
-  ): void {
-    const ofCodec =
-      typeof data === "string"
-        ? isSocketFrameCodecAccepted(data)
-        : data instanceof Uint8Array && encodedFrames.has(data);
-    if (!ofCodec) return super.send(data, optionsOrCallback as SendOptions, cb);
-    const options = typeof optionsOrCallback === "function" ? {} : optionsOrCallback;
+  override send(data: SendData, options?: SendOptions | SendCallback, cb?: SendCallback): void {
+    const [sendOptions, callback] = typeof options === "function" ? [{}, options] : [options, cb];
+    const compressed = data instanceof Uint8Array && zstdFrames.has(data);
     super.send(
       data,
-      { ...options, compress: false },
-      typeof optionsOrCallback === "function" ? optionsOrCallback : cb,
+      compressed ? { ...sendOptions, compress: false } : { ...sendOptions },
+      callback,
     );
   }
 }
@@ -97,33 +49,71 @@ class FrameCodecWebSocket extends NodeWS.WebSocket {
 // honors `threshold` when context takeover is disabled).
 export const SERVER_WEBSOCKET_OPTIONS = {
   perMessageDeflate: true,
-  WebSocket: FrameCodecWebSocket,
+  WebSocket: ServerWebSocket,
 } as const;
 
-const makeStream = (codec: SocketFrameCodec) =>
-  codec === "zstd"
-    ? NodeZlib.createZstdCompress({
-        flush: ZSTD_e_flush,
-        chunkSize: OUTPUT_CHUNK_BYTES,
-        params: ZSTD_PARAMS,
-      })
-    : NodeZlib.createDeflateRaw({ flush: Z_SYNC_FLUSH, chunkSize: OUTPUT_CHUNK_BYTES });
+interface ZlibInternals {
+  readonly _handle: {
+    writeSync(
+      flush: number,
+      input: Uint8Array,
+      inputOffset: number,
+      inputLength: number,
+      output: Uint8Array,
+      outputOffset: number,
+      outputLength: number,
+    ): void;
+  };
+  /** Output space left, then input left, after a write. */
+  readonly _writeState: Uint32Array;
+}
+
+/** Node has no public way to flush a zlib stream synchronously and keep its context. */
+function compressSync(stream: NodeZlib.ZstdCompress & ZlibInternals, input: Buffer): Buffer {
+  const chunks: Array<Buffer> = [];
+  let inputLeft = input.length;
+  let outputLeft: number;
+  do {
+    const chunk = Buffer.allocUnsafe(SYNC_MAX_BYTES + 512);
+    stream._handle.writeSync(
+      ZSTD_e_flush,
+      input,
+      input.length - inputLeft,
+      inputLeft,
+      chunk,
+      0,
+      chunk.length,
+    );
+    if (stream.destroyed) throw stream.errored ?? new Error("zstd stream failed");
+    outputLeft = stream._writeState[0]!;
+    inputLeft = stream._writeState[1]!;
+    chunks.push(chunk.subarray(0, chunk.length - outputLeft));
+  } while (outputLeft === 0);
+  // Copied so that a queued small frame does not retain a whole chunk.
+  return Buffer.concat(chunks);
+}
 
 const writeFailure = (cause: unknown) =>
   new Socket.SocketError({ reason: new Socket.SocketWriteError({ cause }) });
 
 /**
- * One compression context for the socket's life. Each message goes in as its UTF-8 length and
- * bytes and is flushed, so its binary frame decodes on arrival. Compression runs on the thread
- * pool, as permessage-deflate does, and the context is freed with the writer's scope.
+ * Server side: compresses every frame with one zstd context for the socket's life. Each frame is
+ * flushed, so its binary frame decodes on arrival.
  */
-export function encodeSocketFrames(socket: Socket.Socket, codec: SocketFrameCodec): Socket.Socket {
+export function encodeSocketFrames(socket: Socket.Socket): Socket.Socket {
   return Socket.make({
     reader: socket.reader,
     writer: Effect.gen(function* () {
       const writer = yield* socket.writer;
       const stream = yield* Effect.acquireRelease(
-        Effect.sync(() => makeStream(codec)),
+        Effect.sync(
+          () =>
+            NodeZlib.createZstdCompress({
+              flush: ZSTD_e_flush,
+              chunkSize: OUTPUT_CHUNK_BYTES,
+              params: ZSTD_PARAMS,
+            }) as NodeZlib.ZstdCompress & ZlibInternals,
+        ),
         (stream) => Effect.sync(() => stream.destroy()),
       );
       let output: Array<Buffer> = [];
@@ -132,39 +122,43 @@ export function encodeSocketFrames(socket: Socket.Socket, codec: SocketFrameCode
       stream.on("error", (error) => {
         streamError ??= error;
       });
-      // Frames must reach the socket in the order the context saw them.
-      const ordered = yield* Semaphore.make(1);
-      let accepted = false;
 
-      const encode = (frame: string | Uint8Array) =>
+      const compress = (frame: string | Uint8Array) =>
         Effect.callback<Buffer, Socket.SocketError>((resume) => {
-          const byteLength =
-            typeof frame === "string" ? Buffer.byteLength(frame) : frame.byteLength;
-          const message = Buffer.allocUnsafe(SOCKET_FRAME_LENGTH_BYTES + byteLength);
-          message.writeUInt32LE(byteLength, 0);
-          if (typeof frame === "string") message.write(frame, SOCKET_FRAME_LENGTH_BYTES);
-          else message.set(frame, SOCKET_FRAME_LENGTH_BYTES);
-          stream.write(message, (error) => {
-            const failure = error ?? streamError;
-            const bytes = output.length === 1 ? output[0]! : Buffer.concat(output);
+          const input = Buffer.from(frame as string);
+          const done = (error: unknown, bytes?: Buffer) =>
+            resume(bytes ? Effect.succeed(bytes) : Effect.fail(writeFailure(error)));
+          if (input.length <= SYNC_MAX_BYTES && !stream.destroyed) {
+            try {
+              done(undefined, compressSync(stream, input));
+            } catch (error) {
+              done(error);
+            }
+            return;
+          }
+          stream.write(input, (error) => {
+            const chunks = output;
             output = [];
-            encodedFrames.add(bytes);
-            resume(failure ? Effect.fail(writeFailure(failure)) : Effect.succeed(bytes));
+            const failure = error ?? streamError;
+            if (failure) done(failure);
+            else done(undefined, chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks));
           });
         });
 
+      let accepted = false;
       const send = (frame: string | Uint8Array) =>
-        Effect.flatMap(encode(frame), (bytes) => {
+        Effect.flatMap(compress(frame), (bytes) => {
+          zstdFrames.add(bytes);
           if (accepted) return writer.write(bytes);
           accepted = true;
-          return writer.writeAll([socketFrameCodecAccepted(codec), bytes]);
+          return writer.writeAll([SOCKET_ZSTD_ACCEPTED, bytes]);
         });
 
-      // A caller interrupted after its frame entered the context must still send it: the frames
-      // after it depend on it.
+      // Frames must reach the socket in the order the context saw them, and one that entered the
+      // context must be sent even if its caller is interrupted: later frames depend on it.
+      const ordered = yield* Semaphore.make(1);
       const inOrder = <E>(effect: Effect.Effect<void, E>) =>
         Effect.uninterruptible(ordered.withPermits(1)(effect));
-
       return {
         write: (chunk) => inOrder(Socket.isCloseEvent(chunk) ? writer.write(chunk) : send(chunk)),
         writeAll: (chunks) => inOrder(Effect.forEach(chunks, send, { discard: true })),
