@@ -34,8 +34,9 @@ target_sources(
   ../nitrogen/generated/android/t3zstdOnLoad.cpp
   # Shared Nitrogen C++ sources
   ../nitrogen/generated/shared/c++/HybridT3ZstdDecoderSpec.cpp
+  ../nitrogen/generated/shared/c++/HybridT3ZstdSocketSpec.cpp
   # Android-specific Nitrogen C++ sources
-  
+  ../nitrogen/generated/android/c++/JHybridT3ZstdSocketSpec.cpp
 )
 
 # From node_modules/react-native/ReactAndroid/cmake-utils/folly-flags.cmake

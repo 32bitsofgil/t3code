@@ -131,6 +131,9 @@ and new peers keeps text frames and permessage-deflate.
 - **Each app brings its decoder**, since no browser has zstd in `DecompressionStream`. Web and
   desktop use WASM, which decodes for less CPU than the browser's own deflate stream. Both mobile
   apps compile the same C++ (`apps/mobile/modules/t3-zstd`).
+  React Native on Android passes binary frames to JavaScript as base64, which costs the JS thread
+  several times the decode, so there the module decodes on the socket's own thread and JavaScript
+  only sees text.
 - **Parts first, then zstd.** The server splits a frame into parts and compresses each as its own
   frame; the client decodes, then joins. So one frame still costs a slow link at most a part.
 - **A stream cannot skip a frame.** A frame that fails to decode ends the socket, and zstd is not

@@ -2,7 +2,7 @@
   "name": "@t3tools/mobile-zstd-native",
   "version": "0.0.0",
   "private": true,
-  "types": "./src/T3ZstdDecoder.nitro.ts",
+  "types": "./src/index.ts",
   "peerDependencies": {
     "react-native-nitro-modules": "*"
   }

@@ -15,7 +15,9 @@
 #include <fbjni/fbjni.h>
 #include <NitroModules/HybridObjectRegistry.hpp>
 
+#include "JHybridT3ZstdSocketSpec.hpp"
 #include "HybridT3ZstdDecoder.hpp"
+#include <NitroModules/DefaultConstructableObject.hpp>
 
 namespace margelo::nitro::t3zstd {
 
@@ -25,14 +27,21 @@ int initialize(JavaVM* vm) {
   });
 }
 
-
+struct JHybridT3ZstdSocketSpecImpl: public jni::JavaClass<JHybridT3ZstdSocketSpecImpl, JHybridT3ZstdSocketSpec::JavaPart> {
+  static constexpr auto kJavaDescriptor = "Lcom/margelo/nitro/t3zstd/HybridT3ZstdSocket;";
+  static std::shared_ptr<JHybridT3ZstdSocketSpec> create() {
+    static const auto constructorFn = javaClassStatic()->getConstructor<JHybridT3ZstdSocketSpecImpl::javaobject()>();
+    jni::local_ref<JHybridT3ZstdSocketSpec::JavaPart> javaPart = javaClassStatic()->newObject(constructorFn);
+    return javaPart->getJHybridT3ZstdSocketSpec();
+  }
+};
 
 void registerAllNatives() {
   using namespace margelo::nitro;
   using namespace margelo::nitro::t3zstd;
 
   // Register native JNI methods
-  
+  margelo::nitro::t3zstd::JHybridT3ZstdSocketSpec::CxxPart::registerNatives();
 
   // Register Nitro Hybrid Objects
   HybridObjectRegistry::registerHybridObjectConstructor(
@@ -42,6 +51,12 @@ void registerAllNatives() {
                     "The HybridObject \"HybridT3ZstdDecoder\" is not default-constructible! "
                     "Create a public constructor that takes zero arguments to be able to autolink this HybridObject.");
       return std::make_shared<HybridT3ZstdDecoder>();
+    }
+  );
+  HybridObjectRegistry::registerHybridObjectConstructor(
+    "T3ZstdSocket",
+    []() -> std::shared_ptr<HybridObject> {
+      return JHybridT3ZstdSocketSpecImpl::create();
     }
   );
 }

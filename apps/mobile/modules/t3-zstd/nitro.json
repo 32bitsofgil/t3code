@@ -14,6 +14,12 @@
         "language": "c++",
         "implementationClassName": "HybridT3ZstdDecoder"
       }
+    },
+    "T3ZstdSocket": {
+      "android": {
+        "language": "kotlin",
+        "implementationClassName": "HybridT3ZstdSocket"
+      }
     }
   },
   "ignorePaths": ["node_modules", "Vendor"]
