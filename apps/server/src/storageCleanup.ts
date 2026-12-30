@@ -2630,31 +2630,40 @@ const make = Effect.gen(function* () {
             args: ["merge-base", "--is-ancestor", head.commitSha, base.commitSha],
             allowNonZeroExit: true,
           });
+          const range = `${base.commitSha}...${head.commitSha}`;
+          // A right-only merge has no patch id, so --cherry-pick cannot drop it. Use the same
+          // symmetric range: with skewed commit dates, base..head can include a shared merge.
+          const merges =
+            ancestor.exitCode === 1
+              ? yield* git
+                  .execute({
+                    operation: "StorageCleanup.uniqueMerge",
+                    cwd: worktreePath,
+                    args: ["rev-list", "--right-only", "--merges", "-1", "--count", range],
+                    allowNonZeroExit: true,
+                  })
+                  .pipe(Effect.orElseSucceed(() => null))
+              : null;
+          const uniqueMerge =
+            merges?.exitCode === 0 &&
+            !merges.stdoutTruncated &&
+            !merges.stderrTruncated &&
+            trimAsciiWhitespace(merges.stdout) === "1";
           // A rebase or cherry-pick land rewrites SHAs; patch-equivalent commits still count.
-          // Merge commits have no patch id, so `--cherry-pick` never drops them.
-          const integrated =
-            ancestor.exitCode === 0 ||
-            (yield* git
-              .execute({
-                operation: "StorageCleanup.integratedPatches",
-                cwd: worktreePath,
-                args: [
-                  "rev-list",
-                  "--cherry-pick",
-                  "--right-only",
-                  `${base.commitSha}...${head.commitSha}`,
-                ],
-                allowNonZeroExit: true,
-                appendTruncationMarker: true,
-              })
-              .pipe(
-                Effect.map(
-                  (result) =>
-                    result.exitCode === 0 &&
-                    !result.stdoutTruncated &&
-                    trimAsciiWhitespace(result.stdout) === "",
-                ),
-              ));
+          let integrated = ancestor.exitCode === 0;
+          if (!integrated && !uniqueMerge) {
+            const patches = yield* git.execute({
+              operation: "StorageCleanup.integratedPatches",
+              cwd: worktreePath,
+              args: ["rev-list", "--cherry-pick", "--right-only", range],
+              allowNonZeroExit: true,
+              appendTruncationMarker: true,
+            });
+            integrated =
+              patches.exitCode === 0 &&
+              !patches.stdoutTruncated &&
+              trimAsciiWhitespace(patches.stdout) === "";
+          }
           eligible = !detached && integrated && unchangedApplies;
           if (eligible)
             removalReason =
