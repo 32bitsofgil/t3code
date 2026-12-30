@@ -2633,19 +2633,22 @@ const make = Effect.gen(function* () {
           const range = `${base.commitSha}...${head.commitSha}`;
           // Merge commits have no patch id, so `--cherry-pick` never drops them: one is enough to
           // skip the slow patch comparison. Both use the symmetric range, because with skewed
-          // commit dates `base..head` can list a merge that is already on the base.
+          // commit dates `base..head` can list a merge that is already on the base. The probe reads
+          // the count per side: without a merge base, Git ignores a plain `--right-only`.
           const hasUniqueMerge =
             ancestor.exitCode === 1 &&
             (yield* git
               .execute({
                 operation: "StorageCleanup.uniqueMerge",
                 cwd: worktreePath,
-                args: ["rev-list", "--right-only", "--merges", "-1", "--count", range],
+                args: ["rev-list", "--left-right", "--merges", "--count", range],
                 allowNonZeroExit: true,
               })
               .pipe(
                 Effect.map(
-                  (result) => result.exitCode === 0 && trimAsciiWhitespace(result.stdout) === "1",
+                  (result) =>
+                    result.exitCode === 0 &&
+                    /^\d+\t[1-9]\d*$/.test(trimAsciiWhitespace(result.stdout)),
                 ),
                 Effect.orElseSucceed(() => false),
               ));
