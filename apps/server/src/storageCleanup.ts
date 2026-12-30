@@ -957,14 +957,41 @@ const make = Effect.gen(function* () {
     return false;
   });
 
+  // These optional reads must not fetch missing objects. Fall back to the usual checks on failure.
+  const readLocalHistory = Effect.fnUntraced(function* (
+    operation: string,
+    cwd: string,
+    args: string[],
+  ) {
+    const result = yield* git
+      .execute({
+        operation,
+        cwd,
+        args,
+        env: { GIT_NO_LAZY_FETCH: "1" },
+        allowNonZeroExit: true,
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (
+      result?.exitCode !== 0 ||
+      result.stdoutTruncated ||
+      result.stderrTruncated ||
+      result.stderr !== ""
+    )
+      return null;
+    return trimAsciiWhitespace(result.stdout);
+  });
+
+  const fullCommitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
   // Use two small Git reads: statusDetailsLocal also diffs and counts for every worktree.
   // Task-folder checkouts pass undefined to accept any branch: no thread branch follows them,
   // and removal keeps branches. "detached" is a detached HEAD on no branch, which only a merged
   // pull request can hold: `mergedHead` is the commit one was found to hold.
-  const branchChanged = Effect.fn("StorageCleanup.branchChanged")(function* (
+  const inspectBranch = Effect.fn("StorageCleanup.branchChanged")(function* (
     cwd: string,
     branch: string | null | undefined,
-    mergedHead?: string,
+    { mergedHead, readHistory }: { mergedHead?: string | undefined; readHistory?: boolean } = {},
   ) {
     const failure = (detail: string) =>
       new GitCommandError({
@@ -1036,12 +1063,84 @@ const make = Effect.gen(function* () {
       return detachedHead !== "" && detachedHead !== mergedHead && "detached";
     }
     const ref = trimAsciiWhitespace(head.stdout);
+    const name = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : null;
+    const changed = branch !== undefined && name !== branch;
+    // Get the tip and a nearby merge instead of verifying the branch and resolving HEAD
+    // separately. With no range to exclude, -16 bounds the first-parent walk on long branches.
+    if (readHistory && !changed && name !== null) {
+      const history = yield* readLocalHistory("StorageCleanup.branchHistory", cwd, [
+        "rev-list",
+        "--first-parent",
+        "--parents",
+        "-16",
+        `${ref}^{commit}`,
+        "--",
+      ]);
+      if (history) {
+        const commits = history.split(/\r?\n/).map((line) => line.split(" "));
+        const commitSha = commits[0]?.[0];
+        if (commitSha && commits.every((row) => row.every((id) => fullCommitId.test(id)))) {
+          const merge = commits.findIndex((row) => row.length > 2);
+          return {
+            commitSha,
+            throughMerge: merge < 0 ? undefined : commits.slice(0, merge + 1).map((row) => row[0]!),
+          };
+        }
+      }
+    }
     // A deleted branch ref leaves HEAD unborn: nothing can resolve its commit.
     const born = yield* read(["rev-parse", "--verify", "--quiet", ref], 1);
     if (born === null) return true;
     if (born.exitCode !== 0) return "unborn";
-    const name = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : null;
-    return branch !== undefined && name !== branch;
+    return changed;
+  });
+
+  const branchChanged = (cwd: string, branch: string | null | undefined, mergedHead?: string) =>
+    inspectBranch(cwd, branch, { mergedHead });
+
+  const branchIntegrated = Effect.fn("StorageCleanup.branchIntegrated")(function* (
+    cwd: string,
+    head: string,
+    base: string,
+    throughMerge: ReadonlyArray<string> | undefined,
+  ) {
+    // From HEAD to the first merge there's only one path. If the merge is shared, the
+    // merge base must be on that path (including the merge itself). Otherwise the merge
+    // is unique and --cherry-pick cannot drop it, because merges have no patch id.
+    let diverged = false;
+    if (throughMerge && head !== base) {
+      const common = yield* readLocalHistory("StorageCleanup.uniqueMerge", cwd, [
+        "merge-base",
+        head,
+        base,
+      ]);
+      if (common && fullCommitId.test(common)) {
+        if (!throughMerge.includes(common)) return false;
+        diverged = common !== head;
+      }
+    }
+    if (!diverged) {
+      const ancestor = yield* git.execute({
+        operation: "StorageCleanup.integratedBranch",
+        cwd,
+        args: ["merge-base", "--is-ancestor", head, base],
+        allowNonZeroExit: true,
+      });
+      if (ancestor.exitCode === 0) return true;
+    }
+    // A rebase or cherry-pick rewrites SHAs. Patch-equivalent commits still count.
+    const patches = yield* git.execute({
+      operation: "StorageCleanup.integratedPatches",
+      cwd,
+      args: ["rev-list", "--cherry-pick", "--right-only", `${base}...${head}`],
+      allowNonZeroExit: true,
+      appendTruncationMarker: true,
+    });
+    return (
+      patches.exitCode === 0 &&
+      !patches.stdoutTruncated &&
+      trimAsciiWhitespace(patches.stdout) === ""
+    );
   });
 
   // Nothing watches an idle worktree, so its threads still record the branch it left.
@@ -2553,7 +2652,11 @@ const make = Effect.gen(function* () {
         // Moving a project breaks its worktrees' Git link, which would read as a changed branch.
         if (!eligible && !(yield* fs.exists(path.resolve(project.workspaceRoot))))
           return keep("project folder is missing");
-        const changed = yield* branchChanged(worktreePath, thread.branch);
+        const inspected = yield* inspectBranch(worktreePath, thread.branch, {
+          readHistory: !eligible,
+        });
+        const history = typeof inspected === "object" ? inspected : null;
+        const changed = history === null ? inspected : false;
         if (changed === "unborn") return keep("branch ref is missing");
         // Only the merge rule can show that a detached commit on no branch survives removal.
         const detached = changed === "detached" && !eligible && settings.worktreeOnMerge;
@@ -2565,7 +2668,7 @@ const make = Effect.gen(function* () {
         if (changed !== false && !detached) return yield* keepChanged;
         const keepNotDue = (reason: string) =>
           detached ? keepChanged : Effect.sync(() => keep(reason));
-        const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
+        const head = history ?? (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" }));
         let trackedHeads: ReadonlyMap<string, string> | null = null;
         if (!eligible) {
           const repositoryCwd = path.resolve(project.workspaceRoot);
@@ -2624,54 +2727,12 @@ const make = Effect.gen(function* () {
             cwd: worktreePath,
             revision: defaultRef,
           });
-          const ancestor = yield* git.execute({
-            operation: "StorageCleanup.integratedBranch",
-            cwd: worktreePath,
-            args: ["merge-base", "--is-ancestor", head.commitSha, base.commitSha],
-            allowNonZeroExit: true,
-          });
-          const range = `${base.commitSha}...${head.commitSha}`;
-          // Merge commits have no patch id, so `--cherry-pick` never drops them: one is enough to
-          // skip the slow patch comparison. Both use the symmetric range, because with skewed
-          // commit dates `base..head` can list a merge that is already on the base. The probe reads
-          // the count per side: without a merge base, Git ignores a plain `--right-only`.
-          const hasUniqueMerge =
-            ancestor.exitCode === 1 &&
-            (yield* git
-              .execute({
-                operation: "StorageCleanup.uniqueMerge",
-                cwd: worktreePath,
-                args: ["rev-list", "--left-right", "--merges", "--count", range],
-                allowNonZeroExit: true,
-              })
-              .pipe(
-                Effect.map(
-                  (result) =>
-                    result.exitCode === 0 &&
-                    /^\d+\t[1-9]\d*$/.test(trimAsciiWhitespace(result.stdout)),
-                ),
-                Effect.orElseSucceed(() => false),
-              ));
-          // A rebase or cherry-pick land rewrites SHAs; patch-equivalent commits still count.
-          const integrated =
-            ancestor.exitCode === 0 ||
-            (!hasUniqueMerge &&
-              (yield* git
-                .execute({
-                  operation: "StorageCleanup.integratedPatches",
-                  cwd: worktreePath,
-                  args: ["rev-list", "--cherry-pick", "--right-only", range],
-                  allowNonZeroExit: true,
-                  appendTruncationMarker: true,
-                })
-                .pipe(
-                  Effect.map(
-                    (result) =>
-                      result.exitCode === 0 &&
-                      !result.stdoutTruncated &&
-                      trimAsciiWhitespace(result.stdout) === "",
-                  ),
-                )));
+          const integrated = yield* branchIntegrated(
+            worktreePath,
+            head.commitSha,
+            base.commitSha,
+            history?.throughMerge,
+          );
           eligible = !detached && integrated && unchangedApplies;
           if (eligible)
             removalReason =

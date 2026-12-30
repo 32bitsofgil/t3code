@@ -425,6 +425,7 @@ const cleanupFixture = (
     let scheduledThreadIds: string[] = [];
     let branchPullRequests: Record<string, GitManager.GitBranchPullRequest> = {};
     let duringPullRequestLookup: (cwd: string) => Effect.Effect<unknown> = () => Effect.void;
+    let mergeChecks = 0;
     let patchComparisons = 0;
     let statusCommands = 0;
     let gitInspections = 0;
@@ -448,6 +449,7 @@ const cleanupFixture = (
         execute: (input) =>
           Effect.gen(function* () {
             gitInspections++;
+            if (input.operation === "StorageCleanup.uniqueMerge") mergeChecks++;
             if (input.args.includes("--cherry-pick")) patchComparisons++;
             if (input.args[0] === "status") statusCommands++;
             // Inject the edit after cleanup's inspections, just before removal checks status.
@@ -728,6 +730,7 @@ const cleanupFixture = (
       notices: () => [...notices],
       gitInspections: () => gitInspections,
       worktreeListCalls: () => [...worktreeListCalls],
+      mergeChecks: () => mergeChecks,
       patchComparisons: () => patchComparisons,
       statusCommands: () => statusCommands,
       snapshotReads: () => snapshotReads,
@@ -3766,6 +3769,7 @@ describe("storage cleanup reports and local file policies", () => {
           // Both parents are on trunk, but the merge itself is unique to feature.
           yield* command(repo, ["commit", "--allow-empty", "-m", "advance trunk"]);
           yield* command(worktree, ["merge", "--no-ff", "-m", "merge trunk", "trunk"]);
+          yield* command(worktree, ["commit", "--allow-empty", "-m", "after merge"]);
         }
         if (state === "detached") yield* command(repo, ["checkout", "--detach"]);
 
@@ -3774,6 +3778,7 @@ describe("storage cleanup reports and local file policies", () => {
         expect(yield* fs.exists(worktree)).toBe(outcome === "kept");
         // A full status walks the whole checkout; only a removable worktree pays for it.
         if (outcome === "kept") expect(fixture.statusCommands()).toBe(0);
+        if (state === "unmerged") expect(fixture.mergeChecks()).toBe(0);
         if (state === "unique merge") expect(fixture.patchComparisons()).toBe(0);
         expect(
           (yield* command(repo, ["show-ref", "--verify", "refs/heads/feature"])).stdout,
@@ -3797,6 +3802,10 @@ describe("storage cleanup reports and local file policies", () => {
           const remote = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
           yield* command(remote, ["init", "--bare", "-b", "main"]);
           yield* command(repo, ["remote", "add", "origin", remote]);
+          // A recent merge shared with main must not hide the cherry-pick.
+          yield* command(repo, ["commit", "--allow-empty", "-m", "advance main"]);
+          yield* command(worktree, ["merge", "--no-ff", "-m", "shared merge", "main"]);
+          yield* command(repo, ["merge", "--ff-only", "feature"]);
           yield* fs.writeFileString(`${repo}/other.txt`, "someone else's work\n");
           yield* command(repo, ["add", "other.txt"]);
           yield* command(repo, ["commit", "-m", "other work"]);
