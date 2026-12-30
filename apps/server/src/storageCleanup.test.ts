@@ -3945,10 +3945,56 @@ describe("storage cleanup reports and local file policies", () => {
           expect(fixture.patchComparisons()).toBe(1);
           expect(fixture.gitInspections() - inspectionsBeforeSecond).toBeLessThanOrEqual(5);
 
+          // Git's patch-id strips whitespace from path headers too (`foo bar.txt` == `foobar.txt`).
+          const wtSpace = `${worktree}-space`;
+          yield* command(repo, ["worktree", "add", "-b", "br-space", wtSpace, sharedMerge]);
+          yield* fs.writeFileString(`${wtSpace}/foo bar.txt`, "identical patch\n");
+          yield* command(wtSpace, ["add", "foo bar.txt"]);
+          yield* command(wtSpace, ["commit", "-m", "add with space"]);
+          yield* fs.writeFileString(`${repo}/foobar.txt`, "identical patch\n");
+          yield* command(repo, ["add", "foobar.txt"]);
+          yield* command(repo, ["commit", "-m", "add without space"]);
+
           yield* command(repo, ["cherry-pick", "br-disjoint"]);
+          setStoredWorktreePaths([...allPaths, wtSpace]);
+          setThreads([
+            shell({
+              id: ThreadId.make("t-mrg"),
+              branch: "br-deep-merge",
+              worktreePath: wtDeepMerge,
+              archivedAt: at(-DAY_MS),
+            }),
+            shell({
+              id: ThreadId.make("t-dis"),
+              branch: "br-disjoint",
+              worktreePath: wtDisjoint,
+              archivedAt: at(-DAY_MS),
+            }),
+            shell({
+              id: ThreadId.make("t-sh1"),
+              branch: "br-shared1",
+              worktreePath: wtShared1,
+              archivedAt: at(-DAY_MS),
+            }),
+            shell({
+              id: ThreadId.make("t-sh2"),
+              branch: "br-shared2",
+              worktreePath: wtShared2,
+              archivedAt: at(-DAY_MS),
+            }),
+            shell({
+              id: ThreadId.make("t-spc"),
+              branch: "br-space",
+              worktreePath: wtSpace,
+              archivedAt: at(-DAY_MS),
+            }),
+          ]);
           const third = yield* service.runNow;
           expect(
             third.entries.find((entry) => entry.threadId === ThreadId.make("t-dis")),
+          ).toMatchObject({ outcome: "removed" });
+          expect(
+            third.entries.find((entry) => entry.threadId === ThreadId.make("t-spc")),
           ).toMatchObject({ outcome: "removed" });
         }),
       ),

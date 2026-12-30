@@ -1385,9 +1385,22 @@ const make = Effect.gen(function* () {
     const parsedTips = tipRawOut === null ? null : parseRawCommitFiles(tipRawOut);
     if (parsedTips === null) return { refToSha, integratedBySha, knownDiverged, isShallow };
 
-    const checkableLinear = linearBranches.filter(
-      ({ headSha }) => (parsedTips.commits.get(headSha)?.size ?? 0) > 0,
-    );
+    // Git's patch-id strips ASCII whitespace from every diff line, including `diff --git` path
+    // headers (`foo bar.txt` matches `foobar.txt`). Normalize ASCII whitespace on both sides,
+    // and fall back for tips whose paths Git would C-quote (control chars, quotes, backslashes,
+    // or non-ASCII bytes).
+    const isUnquotedPatchPath = (file: string) =>
+      /^[\x20-\x7e]+$/.test(file) && !/["\\]/.test(file);
+    const normalizePatchPath = (file: string) => file.replace(/[ \t\n\r\v\f]+/g, "");
+
+    const checkableLinear = linearBranches.filter(({ headSha }) => {
+      const files = parsedTips.commits.get(headSha);
+      if (files === undefined || files.size === 0) return false;
+      for (const file of files) {
+        if (!isUnquotedPatchPath(file)) return false;
+      }
+      return true;
+    });
     if (checkableLinear.length === 0)
       return { refToSha, integratedBySha, knownDiverged, isShallow };
 
@@ -1434,19 +1447,22 @@ const make = Effect.gen(function* () {
     if (parsedMain === null || parsedMain.commitCount >= BATCH_MAIN_LOG_LIMIT)
       return { refToSha, integratedBySha, knownDiverged, isShallow };
 
-    // Index only files touched by at least one linear branch tip.
+    // Index only normalized paths touched by at least one linear branch tip.
     const relevantFiles = new Set<string>();
     for (const { headSha } of checkableLinear) {
-      for (const file of parsedTips.commits.get(headSha)!) relevantFiles.add(file);
+      for (const file of parsedTips.commits.get(headSha)!) {
+        relevantFiles.add(normalizePatchPath(file));
+      }
     }
     const mainCommitsByFile = new Map<string, Set<string>>();
     for (const [commitSha, files] of parsedMain.commits) {
       for (const file of files) {
-        if (!relevantFiles.has(file)) continue;
-        let set = mainCommitsByFile.get(file);
+        const normalized = normalizePatchPath(file);
+        if (!relevantFiles.has(normalized)) continue;
+        let set = mainCommitsByFile.get(normalized);
         if (set === undefined) {
           set = new Set<string>();
-          mainCommitsByFile.set(file, set);
+          mainCommitsByFile.set(normalized, set);
         }
         set.add(commitSha);
       }
@@ -1458,7 +1474,7 @@ const make = Effect.gen(function* () {
       const files = parsedTips.commits.get(headSha)!;
       let candidates: Set<string> | null = null;
       for (const file of files) {
-        const touching = mainCommitsByFile.get(file);
+        const touching = mainCommitsByFile.get(normalizePatchPath(file));
         if (touching === undefined || touching.size === 0) {
           candidates = new Set<string>();
           break;
