@@ -52,6 +52,7 @@ import * as ServerConfig from "./config.ts";
 import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
+import { parseGitfileTarget } from "./project/worktreeContainer.ts";
 import { scratchFolderRoot } from "./project/ManagedProjectFolders.ts";
 import * as EventSink from "./orchestration-v2/EventSink.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
@@ -962,6 +963,11 @@ const make = Effect.gen(function* () {
     operation: string,
     cwd: string,
     args: string[],
+    options?: {
+      readonly stdin?: string;
+      readonly maxOutputBytes?: number;
+      readonly preserveWhitespace?: boolean;
+    },
   ) {
     const result = yield* git
       .execute({
@@ -970,6 +976,11 @@ const make = Effect.gen(function* () {
         args,
         env: { GIT_NO_LAZY_FETCH: "1" },
         allowNonZeroExit: true,
+        ...(options?.stdin === undefined ? {} : { stdin: options.stdin }),
+        ...(options?.maxOutputBytes === undefined
+          ? {}
+          : { maxOutputBytes: options.maxOutputBytes }),
+        appendTruncationMarker: true,
       })
       .pipe(Effect.orElseSucceed(() => null));
     if (
@@ -979,10 +990,532 @@ const make = Effect.gen(function* () {
       result.stderr !== ""
     )
       return null;
-    return trimAsciiWhitespace(result.stdout);
+    return options?.preserveWhitespace ? result.stdout : trimAsciiWhitespace(result.stdout);
   });
 
   const fullCommitId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+  const BATCH_REF_CHUNK_SIZE = 500;
+  const BATCH_REV_LIST_LIMIT = 32_768;
+  const BATCH_MAIN_LOG_LIMIT = 4_096;
+  const PATCH_ID_CHUNK_SIZE = 500;
+  const PATCH_ID_CACHE_LIMIT = 20_000;
+  const NOT_INTEGRATED_CACHE_LIMIT = 20_000;
+  const BATCH_OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
+  // A commit's patch-id is an immutable function of its commit SHA (tree + parent).
+  // Only verified clean local results enter these caches; errors or missing objects never do.
+  const commitPatchIds = new Map<string, string>();
+  const knownNotIntegrated = new Set<string>();
+  const cachePatchId = (commonDir: string, commitSha: string, patchId: string) => {
+    const key = `${commonDir}\0${commitSha}`;
+    if (commitPatchIds.size >= PATCH_ID_CACHE_LIMIT && !commitPatchIds.has(key)) {
+      let dropped = 0;
+      for (const existing of commitPatchIds.keys()) {
+        commitPatchIds.delete(existing);
+        if (++dropped >= PATCH_ID_CACHE_LIMIT / 2) break;
+      }
+    }
+    commitPatchIds.set(key, patchId);
+  };
+  const cacheNotIntegrated = (commonDir: string, baseSha: string, headSha: string) => {
+    const key = `${commonDir}\0${baseSha}\0${headSha}`;
+    if (knownNotIntegrated.size >= NOT_INTEGRATED_CACHE_LIMIT && !knownNotIntegrated.has(key)) {
+      let dropped = 0;
+      for (const existing of knownNotIntegrated) {
+        knownNotIntegrated.delete(existing);
+        if (++dropped >= NOT_INTEGRATED_CACHE_LIMIT / 2) break;
+      }
+    }
+    knownNotIntegrated.add(key);
+  };
+
+  // Parse NUL-delimited `--raw -r -z --no-renames --format=%H` output from `diff-tree` or `log`.
+  // Returns null on malformed output or rename/copy statuses so callers fall back safely.
+  const parseRawCommitFiles = (
+    stdout: string,
+  ): { readonly commits: Map<string, Set<string>>; readonly commitCount: number } | null => {
+    const commits = new Map<string, Set<string>>();
+    let commitCount = 0;
+    let currentCommit: string | null = null;
+    const tokens = stdout.split("\0");
+    // Trailing NUL produces a final empty token; tolerate an empty stdout as zero commits.
+    const end =
+      tokens.length > 0 && tokens[tokens.length - 1] === "" ? tokens.length - 1 : tokens.length;
+    for (let i = 0; i < end; i++) {
+      const token = tokens[i]!;
+      const rawLine = token.startsWith("\n:") ? token.slice(1) : token;
+      if (rawLine.startsWith(":")) {
+        if (currentCommit === null || i + 1 >= end) return null;
+        const status = rawLine.slice(rawLine.lastIndexOf(" ") + 1);
+        if (status.startsWith("R") || status.startsWith("C")) return null;
+        const filePath = tokens[++i]!;
+        let files = commits.get(currentCommit);
+        if (files === undefined) {
+          files = new Set<string>();
+          commits.set(currentCommit, files);
+        }
+        files.add(filePath);
+        continue;
+      }
+      if (!fullCommitId.test(token)) return null;
+      currentCommit = token;
+      commitCount++;
+    }
+    return { commits, commitCount };
+  };
+
+  const resolveRepoCommonDirFast = Effect.fnUntraced(function* (repositoryCwd: string) {
+    const dotGit = path.join(repositoryCwd, ".git");
+    const stat = yield* fs.lstat(dotGit).pipe(Effect.orElseSucceed(() => null));
+    if (stat === null) return null;
+    if (stat.type === "Directory") {
+      return yield* fs.realPath(dotGit).pipe(Effect.orElseSucceed(() => null));
+    }
+    if (stat.type !== "File") return null;
+    const contents = yield* fs.readFileString(dotGit).pipe(Effect.orElseSucceed(() => null));
+    const target = contents === null ? undefined : parseGitfileTarget(contents);
+    if (target === undefined) return null;
+    const gitDir = path.resolve(repositoryCwd, target);
+    const commondir = yield* fs
+      .readFileString(path.join(gitDir, "commondir"))
+      .pipe(Effect.orElseSucceed(() => null));
+    const resolved = commondir === null ? gitDir : path.resolve(gitDir, commondir.trim());
+    return yield* fs.realPath(resolved).pipe(Effect.orElseSucceed(() => null));
+  });
+
+  // Read a standard linked worktree's HEAD and paused-state markers directly from its admin dir
+  // so healthy worktrees avoid spawning per-worktree Git processes. Any unusual state (detached
+  // HEAD, locked index, paused operation, reftable, git-annex symlink, env override) returns null
+  // and falls back to `inspectBranch`.
+  const readLinkedBranchFast = Effect.fnUntraced(function* (cwd: string) {
+    const dotGit = path.join(cwd, ".git");
+    const stat = yield* fs.lstat(dotGit).pipe(Effect.orElseSucceed(() => null));
+    if (stat?.type !== "File") return null;
+    const contents = yield* fs.readFileString(dotGit).pipe(Effect.orElseSucceed(() => null));
+    const target = contents === null ? undefined : parseGitfileTarget(contents);
+    if (target === undefined) return null;
+    const adminDir = path.resolve(cwd, target);
+    const entries = yield* fs.readDirectory(adminDir).pipe(Effect.orElseSucceed(() => null));
+    if (entries === null) return null;
+    const names = new Set(entries);
+    if (
+      names.has("index.lock") ||
+      names.has("reftable") ||
+      !names.has("HEAD") ||
+      !names.has("commondir") ||
+      PAUSED_OPERATION_STATES.some((state) => names.has(state))
+    )
+      return null;
+    const commondirRaw = yield* fs
+      .readFileString(path.join(adminDir, "commondir"))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (commondirRaw === null) return null;
+    const commonDir = yield* fs
+      .realPath(path.resolve(adminDir, commondirRaw.trim()))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (commonDir === null) return null;
+    if (yield* fs.exists(path.join(commonDir, "reftable")).pipe(Effect.orElseSucceed(() => true)))
+      return null;
+    const headRaw = yield* fs
+      .readFileString(path.join(adminDir, "HEAD"))
+      .pipe(Effect.orElseSucceed(() => null));
+    if (headRaw === null) return null;
+    const headLine = trimAsciiWhitespace(headRaw);
+    if (!headLine.startsWith("ref: refs/heads/")) return null;
+    const ref = headLine.slice("ref: ".length);
+    const name = ref.slice("refs/heads/".length);
+    if (name === "") return null;
+    return { ref, name, commonDir, adminDir };
+  });
+
+  // Compute Git patch-ids matching `rev-list --cherry-pick`'s built-in diff options (myers, -U3,
+  // --binary, --no-renames, --no-ext-diff, --no-textconv, whitespace-stripped). Reuses immutable
+  // cached results per `(commonDir, commitSha)` and returns null if any chunk fails or truncates.
+  const computePatchIds = Effect.fn("StorageCleanup.computePatchIds")(function* (
+    cwd: string,
+    commonDir: string,
+    commits: ReadonlyArray<string>,
+  ) {
+    const result = new Map<string, string>();
+    const missing: string[] = [];
+    for (const sha of commits) {
+      const cached = commitPatchIds.get(`${commonDir}\0${sha}`);
+      if (cached !== undefined) result.set(sha, cached);
+      else missing.push(sha);
+    }
+    for (let start = 0; start < missing.length; start += PATCH_ID_CHUNK_SIZE) {
+      const chunk = missing.slice(start, start + PATCH_ID_CHUNK_SIZE);
+      const diff = yield* readLocalHistory(
+        "StorageCleanup.batchDiffTree",
+        cwd,
+        [
+          "-c",
+          "diff.noprefix=false",
+          "-c",
+          "diff.mnemonicPrefix=false",
+          "-c",
+          "diff.renames=false",
+          "-c",
+          "diff.algorithm=myers",
+          "-c",
+          "diff.context=3",
+          "-c",
+          "diff.interHunkContext=0",
+          "-c",
+          "diff.indentHeuristic=true",
+          "-c",
+          "diff.submodule=short",
+          "-c",
+          "diff.orderFile=",
+          "-c",
+          "core.quotePath=true",
+          "diff-tree",
+          "--stdin",
+          "--root",
+          "-p",
+          "--binary",
+          "-U3",
+          "--no-renames",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-color",
+        ],
+        {
+          stdin: `${chunk.join("\n")}\n`,
+          maxOutputBytes: BATCH_OUTPUT_MAX_BYTES,
+          preserveWhitespace: true,
+        },
+      );
+      if (diff === null) return null;
+      const patchIdsOut = yield* readLocalHistory(
+        "StorageCleanup.batchPatchId",
+        cwd,
+        ["-c", "patchid.verbatim=false", "patch-id", "--stable"],
+        { stdin: diff, maxOutputBytes: BATCH_OUTPUT_MAX_BYTES },
+      );
+      if (patchIdsOut === null) return null;
+      for (const line of patchIdsOut.split(/\r?\n/)) {
+        if (line === "") continue;
+        const space = line.indexOf(" ");
+        if (space <= 0) return null;
+        const patchId = line.slice(0, space);
+        const commitSha = line.slice(space + 1);
+        if (!fullCommitId.test(patchId) || !fullCommitId.test(commitSha)) return null;
+        result.set(commitSha, patchId);
+        cachePatchId(commonDir, commitSha, patchId);
+      }
+    }
+    return result;
+  });
+
+  // Batch branch SHA resolution, exact ancestry, unique-merge detection, and shared patch-id
+  // elimination across all worktrees of one repository against one base commit. Only Git's own
+  // `for-each-ref --merged` (or `head === base`) sets `true`; all other fast paths can only prove
+  // `false` and leave any uncertain branch unresolved so the original per-worktree check runs.
+  const evaluateRepoBranches = Effect.fn("StorageCleanup.evaluateRepoBranches")(function* (
+    cwd: string,
+    commonDir: string,
+    baseSha: string,
+    refs: ReadonlyArray<string>,
+  ) {
+    const refToSha = new Map<string, string>();
+    const integratedBySha = new Map<string, boolean>();
+    const knownDiverged = new Set<string>();
+    const uniqueRefs = [...new Set(refs)];
+    if (uniqueRefs.length === 0)
+      return { refToSha, integratedBySha, knownDiverged, isShallow: true };
+
+    // Shallow repositories can later be unshallowed, changing reachability between existing SHAs.
+    const isShallow = yield* fs
+      .exists(path.join(commonDir, "shallow"))
+      .pipe(Effect.orElseSucceed(() => true));
+
+    // Step 1: Resolve all branch refs to commit SHAs in one (chunked) Git call.
+    for (let start = 0; start < uniqueRefs.length; start += BATCH_REF_CHUNK_SIZE) {
+      const chunk = uniqueRefs.slice(start, start + BATCH_REF_CHUNK_SIZE);
+      const out = yield* readLocalHistory(
+        "StorageCleanup.batchResolveRefs",
+        cwd,
+        ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)", ...chunk],
+        { maxOutputBytes: BATCH_OUTPUT_MAX_BYTES },
+      );
+      if (out === null) return { refToSha, integratedBySha, knownDiverged, isShallow };
+      for (const line of out.split(/\r?\n/)) {
+        if (line === "") continue;
+        const [refName, objectName, objectType] = line.split("\0");
+        if (refName && objectType === "commit" && objectName && fullCommitId.test(objectName)) {
+          refToSha.set(refName, objectName);
+        }
+      }
+    }
+
+    const markNotIntegrated = (headSha: string) => {
+      integratedBySha.set(headSha, false);
+      if (!isShallow) cacheNotIntegrated(commonDir, baseSha, headSha);
+    };
+
+    const refsByHead = new Map<string, string[]>();
+    for (const [refName, sha] of refToSha) {
+      if (sha === baseSha) {
+        integratedBySha.set(sha, true);
+        continue;
+      }
+      if (!isShallow && knownNotIntegrated.has(`${commonDir}\0${baseSha}\0${sha}`)) {
+        integratedBySha.set(sha, false);
+        continue;
+      }
+      const list = refsByHead.get(sha);
+      if (list === undefined) refsByHead.set(sha, [refName]);
+      else list.push(refName);
+    }
+    const nonEqualHeads = [...refsByHead.keys()];
+    if (nonEqualHeads.length === 0) return { refToSha, integratedBySha, knownDiverged, isShallow };
+
+    // Step 2: One clock-skew-safe `--right-only` walk across all `base...head` ranges gives both
+    // ancestor candidates (absent from output) and every unique right-side merge at any depth.
+    const revListOut = yield* readLocalHistory(
+      "StorageCleanup.batchRightOnly",
+      cwd,
+      ["rev-list", "--parents", "--right-only", `--max-count=${BATCH_REV_LIST_LIMIT}`, "--stdin"],
+      {
+        stdin: `${nonEqualHeads.map((head) => `${baseSha}...${head}`).join("\n")}\n`,
+        maxOutputBytes: BATCH_OUTPUT_MAX_BYTES,
+      },
+    );
+    if (revListOut === null) return { refToSha, integratedBySha, knownDiverged, isShallow };
+    const revLines = revListOut === "" ? [] : revListOut.split(/\r?\n/);
+    if (revLines.length >= BATCH_REV_LIST_LIMIT)
+      return { refToSha, integratedBySha, knownDiverged, isShallow };
+
+    const parentsByCommit = new Map<string, string[]>();
+    for (const line of revLines) {
+      const parts = line.split(" ");
+      const sha = parts[0];
+      if (!sha || !parts.every((id) => fullCommitId.test(id)))
+        return { refToSha, integratedBySha, knownDiverged, isShallow };
+      parentsByCommit.set(sha, parts.slice(1));
+    }
+
+    const ancestorCandidateRefs: string[] = [];
+    const linearBranches: Array<{ readonly headSha: string; readonly boundaryParent: string }> = [];
+    for (const headSha of nonEqualHeads) {
+      if (!parentsByCommit.has(headSha)) {
+        for (const refName of refsByHead.get(headSha) ?? []) ancestorCandidateRefs.push(refName);
+        continue;
+      }
+      knownDiverged.add(headSha);
+      // Traverse the right-only DAG from `headSha`. Any merge commit proves `integrated = false`
+      // because `--cherry-pick` never drops merges. A merge-free chain has at most one boundary
+      // parent in `base`'s ancestry, which is its exact merge-base with `base`.
+      let current: string | undefined = headSha;
+      let hasMerge = false;
+      let boundaryParent: string | null = null;
+      const seen = new Set<string>();
+      while (current !== undefined) {
+        if (seen.has(current)) {
+          boundaryParent = null;
+          break;
+        }
+        seen.add(current);
+        const parents = parentsByCommit.get(current);
+        if (parents === undefined) {
+          boundaryParent = current;
+          break;
+        }
+        if (parents.length >= 2) {
+          hasMerge = true;
+          break;
+        }
+        current = parents[0];
+      }
+      if (hasMerge) {
+        markNotIntegrated(headSha);
+      } else if (boundaryParent !== null) {
+        linearBranches.push({ headSha, boundaryParent });
+      }
+    }
+
+    // Step 3: Verify ancestor candidates with Git's own `--merged` check before marking `true`.
+    if (ancestorCandidateRefs.length > 0) {
+      for (let start = 0; start < ancestorCandidateRefs.length; start += BATCH_REF_CHUNK_SIZE) {
+        const chunk = ancestorCandidateRefs.slice(start, start + BATCH_REF_CHUNK_SIZE);
+        const mergedOut = yield* readLocalHistory(
+          "StorageCleanup.batchMergedRefs",
+          cwd,
+          ["for-each-ref", `--merged=${baseSha}`, "--format=%(refname)%00%(objectname)", ...chunk],
+          { maxOutputBytes: BATCH_OUTPUT_MAX_BYTES },
+        );
+        if (mergedOut === null) break;
+        for (const line of mergedOut.split(/\r?\n/)) {
+          if (line === "") continue;
+          const [refName, objectName] = line.split("\0");
+          if (refName && objectName && refToSha.get(refName) === objectName) {
+            integratedBySha.set(objectName, true);
+          }
+        }
+      }
+    }
+
+    if (linearBranches.length === 0) return { refToSha, integratedBySha, knownDiverged, isShallow };
+
+    // Step 4: For remaining linear branches, if a branch's tip commit has no patch-equivalent
+    // non-merge commit in `boundaryParent..base`, then `--cherry-pick` cannot drop the tip commit
+    // and `integrated = false`. First filter by changed file paths (tree-only, no blob diffs),
+    // then compute patch-ids once for the shared candidate commits on `base`.
+    const tipRawOut = yield* readLocalHistory(
+      "StorageCleanup.batchTipFiles",
+      cwd,
+      [
+        "-c",
+        "core.quotePath=false",
+        "diff-tree",
+        "--stdin",
+        "--root",
+        "--raw",
+        "-r",
+        "-z",
+        "--no-renames",
+        "--format=%H",
+      ],
+      {
+        stdin: `${linearBranches.map((entry) => entry.headSha).join("\n")}\n`,
+        maxOutputBytes: BATCH_OUTPUT_MAX_BYTES,
+        preserveWhitespace: true,
+      },
+    );
+    const parsedTips = tipRawOut === null ? null : parseRawCommitFiles(tipRawOut);
+    if (parsedTips === null) return { refToSha, integratedBySha, knownDiverged, isShallow };
+
+    const checkableLinear = linearBranches.filter(
+      ({ headSha }) => (parsedTips.commits.get(headSha)?.size ?? 0) > 0,
+    );
+    if (checkableLinear.length === 0)
+      return { refToSha, integratedBySha, knownDiverged, isShallow };
+
+    const uniqueBoundaries = [...new Set(checkableLinear.map((entry) => entry.boundaryParent))];
+    let stopCommit: string | null = uniqueBoundaries[0]!;
+    if (uniqueBoundaries.length > 1) {
+      let current: string | null = baseSha;
+      for (let start = 0; start < uniqueBoundaries.length; start += BATCH_REF_CHUNK_SIZE) {
+        const chunk = uniqueBoundaries.slice(start, start + BATCH_REF_CHUNK_SIZE);
+        current = yield* readLocalHistory("StorageCleanup.batchMergeBase", cwd, [
+          "merge-base",
+          "--octopus",
+          current,
+          ...chunk,
+        ]);
+        if (current === null || !fullCommitId.test(current)) {
+          current = null;
+          break;
+        }
+      }
+      stopCommit = current;
+      if (stopCommit === null) return { refToSha, integratedBySha, knownDiverged, isShallow };
+    }
+
+    const mainRawOut = yield* readLocalHistory(
+      "StorageCleanup.batchMainFiles",
+      cwd,
+      [
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--root",
+        "--no-merges",
+        "--raw",
+        "-z",
+        "--no-renames",
+        `--max-count=${BATCH_MAIN_LOG_LIMIT}`,
+        "--format=%H",
+        `${stopCommit}..${baseSha}`,
+      ],
+      { maxOutputBytes: BATCH_OUTPUT_MAX_BYTES, preserveWhitespace: true },
+    );
+    const parsedMain = mainRawOut === null ? null : parseRawCommitFiles(mainRawOut);
+    if (parsedMain === null || parsedMain.commitCount >= BATCH_MAIN_LOG_LIMIT)
+      return { refToSha, integratedBySha, knownDiverged, isShallow };
+
+    // Index only files touched by at least one linear branch tip.
+    const relevantFiles = new Set<string>();
+    for (const { headSha } of checkableLinear) {
+      for (const file of parsedTips.commits.get(headSha)!) relevantFiles.add(file);
+    }
+    const mainCommitsByFile = new Map<string, Set<string>>();
+    for (const [commitSha, files] of parsedMain.commits) {
+      for (const file of files) {
+        if (!relevantFiles.has(file)) continue;
+        let set = mainCommitsByFile.get(file);
+        if (set === undefined) {
+          set = new Set<string>();
+          mainCommitsByFile.set(file, set);
+        }
+        set.add(commitSha);
+      }
+    }
+
+    const needPatchId: Array<{ readonly headSha: string; readonly candidates: Set<string> }> = [];
+    const candidateMainSet = new Set<string>();
+    for (const { headSha } of checkableLinear) {
+      const files = parsedTips.commits.get(headSha)!;
+      let candidates: Set<string> | null = null;
+      for (const file of files) {
+        const touching = mainCommitsByFile.get(file);
+        if (touching === undefined || touching.size === 0) {
+          candidates = new Set<string>();
+          break;
+        }
+        if (candidates === null) {
+          candidates = new Set<string>(touching);
+        } else {
+          for (const commitSha of candidates) {
+            if (!touching.has(commitSha)) candidates.delete(commitSha);
+          }
+          if (candidates.size === 0) break;
+        }
+      }
+      if (candidates === null || candidates.size === 0) {
+        markNotIntegrated(headSha);
+      } else {
+        needPatchId.push({ headSha, candidates });
+        for (const commitSha of candidates) candidateMainSet.add(commitSha);
+      }
+    }
+
+    if (needPatchId.length === 0) return { refToSha, integratedBySha, knownDiverged, isShallow };
+
+    // For a single uncached linear branch, one native `rev-list --cherry-pick` in C avoids
+    // piping diffs through Node; batching pays off when 2+ branches share `base` or `base` is cached.
+    let uncachedMainCount = 0;
+    for (const commitSha of candidateMainSet) {
+      if (!commitPatchIds.has(`${commonDir}\0${commitSha}`)) uncachedMainCount++;
+    }
+    if (needPatchId.length === 1 && uncachedMainCount > 0)
+      return { refToSha, integratedBySha, knownDiverged, isShallow };
+
+    const commitsToHash = [...needPatchId.map((entry) => entry.headSha), ...candidateMainSet];
+    const patchIds = yield* computePatchIds(cwd, commonDir, commitsToHash);
+    if (patchIds === null) return { refToSha, integratedBySha, knownDiverged, isShallow };
+
+    for (const { headSha, candidates } of needPatchId) {
+      const tipPid = patchIds.get(headSha);
+      if (tipPid === undefined) continue;
+      let complete = true;
+      let matched = false;
+      for (const mainSha of candidates) {
+        const mainPid = patchIds.get(mainSha);
+        if (mainPid === undefined) {
+          complete = false;
+          break;
+        }
+        if (mainPid === tipPid) {
+          matched = true;
+          break;
+        }
+      }
+      if (complete && !matched) markNotIntegrated(headSha);
+    }
+
+    return { refToSha, integratedBySha, knownDiverged, isShallow };
+  });
 
   // Use two small Git reads: statusDetailsLocal also diffs and counts for every worktree.
   // Task-folder checkouts pass undefined to accept any branch: no thread branch follows them,
@@ -991,7 +1524,7 @@ const make = Effect.gen(function* () {
   const inspectBranch = Effect.fn("StorageCleanup.branchChanged")(function* (
     cwd: string,
     branch: string | null | undefined,
-    { mergedHead, readHistory }: { mergedHead?: string | undefined; readHistory?: boolean } = {},
+    { mergedHead }: { mergedHead?: string | undefined } = {},
   ) {
     const failure = (detail: string) =>
       new GitCommandError({
@@ -1063,63 +1596,27 @@ const make = Effect.gen(function* () {
       return detachedHead !== "" && detachedHead !== mergedHead && "detached";
     }
     const ref = trimAsciiWhitespace(head.stdout);
-    const name = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : null;
-    const changed = branch !== undefined && name !== branch;
-    // Get the tip and a nearby merge instead of verifying the branch and resolving HEAD
-    // separately. With no range to exclude, -16 bounds the first-parent walk on long branches.
-    if (readHistory && !changed && name !== null) {
-      const history = yield* readLocalHistory("StorageCleanup.branchHistory", cwd, [
-        "rev-list",
-        "--first-parent",
-        "--parents",
-        "-16",
-        `${ref}^{commit}`,
-        "--",
-      ]);
-      if (history) {
-        const commits = history.split(/\r?\n/).map((line) => line.split(" "));
-        const commitSha = commits[0]?.[0];
-        if (commitSha && commits.every((row) => row.every((id) => fullCommitId.test(id)))) {
-          const merge = commits.findIndex((row) => row.length > 2);
-          return {
-            commitSha,
-            throughMerge: merge < 0 ? undefined : commits.slice(0, merge + 1).map((row) => row[0]!),
-          };
-        }
-      }
-    }
     // A deleted branch ref leaves HEAD unborn: nothing can resolve its commit.
     const born = yield* read(["rev-parse", "--verify", "--quiet", ref], 1);
     if (born === null) return true;
     if (born.exitCode !== 0) return "unborn";
-    return changed;
+    const name = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : null;
+    return branch !== undefined && name !== branch;
   });
 
   const branchChanged = (cwd: string, branch: string | null | undefined, mergedHead?: string) =>
     inspectBranch(cwd, branch, { mergedHead });
 
-  const branchIntegrated = Effect.fn("StorageCleanup.branchIntegrated")(function* (
+  const branchIntegratedFallback = Effect.fn("StorageCleanup.branchIntegrated")(function* (
     cwd: string,
     head: string,
     base: string,
-    throughMerge: ReadonlyArray<string> | undefined,
+    options?: {
+      readonly skipAncestorCheck?: boolean;
+      readonly cacheKey?: { readonly commonDir: string; readonly isShallow: boolean };
+    },
   ) {
-    // From HEAD to the first merge there's only one path. If the merge is shared, the
-    // merge base must be on that path (including the merge itself). Otherwise the merge
-    // is unique and --cherry-pick cannot drop it, because merges have no patch id.
-    let diverged = false;
-    if (throughMerge && head !== base) {
-      const common = yield* readLocalHistory("StorageCleanup.uniqueMerge", cwd, [
-        "merge-base",
-        head,
-        base,
-      ]);
-      if (common && fullCommitId.test(common)) {
-        if (!throughMerge.includes(common)) return false;
-        diverged = common !== head;
-      }
-    }
-    if (!diverged) {
+    if (!options?.skipAncestorCheck) {
       const ancestor = yield* git.execute({
         operation: "StorageCleanup.integratedBranch",
         cwd,
@@ -1129,6 +1626,7 @@ const make = Effect.gen(function* () {
       if (ancestor.exitCode === 0) return true;
     }
     // A rebase or cherry-pick rewrites SHAs. Patch-equivalent commits still count.
+    // Merge commits have no patch id, so `--cherry-pick` never drops them.
     const patches = yield* git.execute({
       operation: "StorageCleanup.integratedPatches",
       cwd,
@@ -1136,11 +1634,22 @@ const make = Effect.gen(function* () {
       allowNonZeroExit: true,
       appendTruncationMarker: true,
     });
-    return (
+    const integrated =
       patches.exitCode === 0 &&
       !patches.stdoutTruncated &&
-      trimAsciiWhitespace(patches.stdout) === ""
-    );
+      trimAsciiWhitespace(patches.stdout) === "";
+    if (
+      !integrated &&
+      patches.exitCode === 0 &&
+      !patches.stdoutTruncated &&
+      !patches.stderrTruncated &&
+      patches.stderr === "" &&
+      options?.cacheKey &&
+      !options.cacheKey.isShallow
+    ) {
+      cacheNotIntegrated(options.cacheKey.commonDir, base, head);
+    }
+    return integrated;
   });
 
   // Nothing watches an idle worktree, so its threads still record the branch it left.
@@ -2026,6 +2535,82 @@ const make = Effect.gen(function* () {
     // Failures are cached too, so one broken repository costs one fetch per sweep.
     const refreshedDefaultRefs = new Map<string, Map<string, Exit.Exit<void, GitCommandError>>>();
     const defaultBranches = new Map<string, string | null>();
+    // Per-sweep repository metadata cache avoids repeating `git remote`, project HEAD, and
+    // base commit lookups for every worktree belonging to the same repository.
+    const repoCommonDirs = new Map<string, string | null>();
+    const repoPrimaryRemotes = new Map<string, Exit.Exit<string | null, GitCommandError>>();
+    const repoProjectHeads = new Map<
+      string,
+      Exit.Exit<{ readonly defaultRef: string; readonly branch: string } | null, GitCommandError>
+    >();
+    const repoBaseCommits = new Map<
+      string,
+      Exit.Exit<{ readonly commitSha: string }, GitCommandError>
+    >();
+    const repoBatches = new Map<string, Effect.Success<ReturnType<typeof evaluateRepoBranches>>>();
+    const getRepoCommonDir = Effect.fnUntraced(function* (repositoryCwd: string) {
+      const cached = repoCommonDirs.get(repositoryCwd);
+      if (cached !== undefined) return cached;
+      const resolved = yield* resolveRepoCommonDirFast(repositoryCwd);
+      repoCommonDirs.set(repositoryCwd, resolved);
+      return resolved;
+    });
+    const getRepoPrimaryRemote = Effect.fnUntraced(function* (repositoryCwd: string) {
+      let cached = repoPrimaryRemotes.get(repositoryCwd);
+      if (cached === undefined) {
+        cached = yield* Effect.exit(
+          Effect.gen(function* () {
+            const remotes = yield* git.execute({
+              operation: "StorageCleanup.listRemotes",
+              cwd: repositoryCwd,
+              args: ["remote"],
+            });
+            return remotes.stdout.trim() === ""
+              ? null
+              : yield* git.resolvePrimaryRemoteName(repositoryCwd);
+          }),
+        );
+        repoPrimaryRemotes.set(repositoryCwd, cached);
+      }
+      return yield* cached;
+    });
+    const getRepoProjectHead = Effect.fnUntraced(function* (repositoryCwd: string) {
+      let cached = repoProjectHeads.get(repositoryCwd);
+      if (cached === undefined) {
+        cached = yield* Effect.exit(
+          git
+            .execute({
+              operation: "StorageCleanup.resolveProjectBranch",
+              cwd: repositoryCwd,
+              args: ["symbolic-ref", "--quiet", "HEAD"],
+              allowNonZeroExit: true,
+            })
+            .pipe(
+              Effect.map((projectHead) => {
+                if (projectHead.exitCode !== 0) return null;
+                const defaultRef = trimAsciiWhitespace(projectHead.stdout);
+                return { defaultRef, branch: defaultRef.slice("refs/heads/".length) };
+              }),
+            ),
+        );
+        repoProjectHeads.set(repositoryCwd, cached);
+      }
+      return yield* cached;
+    });
+    const getRepoBaseCommit = Effect.fnUntraced(function* (
+      repositoryCwd: string,
+      defaultRef: string,
+    ) {
+      const key = `${repositoryCwd}\0${defaultRef}`;
+      let cached = repoBaseCommits.get(key);
+      if (cached === undefined) {
+        cached = yield* Effect.exit(
+          git.resolveCommit({ cwd: repositoryCwd, revision: defaultRef }),
+        );
+        repoBaseCommits.set(key, cached);
+      }
+      return yield* cached;
+    });
     // Pre-lease screening caches project realPaths per sweep; under-lease checks always resolve afresh.
     const projectRealPaths = new Map<string, string>();
     const resolveDefaultBranch = Effect.fnUntraced(function* (
@@ -2133,7 +2718,19 @@ const make = Effect.gen(function* () {
     ];
     // Deleted threads can share a checkout. Reuse only reasons to keep it, never permission to remove it.
     const dirtyWorktrees = new Map<string, string>();
-    for (const thread of candidates) {
+    const fastBranchesByWorktree = new Map<
+      string,
+      Effect.Success<ReturnType<typeof readLinkedBranchFast>>
+    >();
+    const readFastBranchCached = Effect.fnUntraced(function* (worktreePath: string) {
+      if (fastBranchesByWorktree.has(worktreePath))
+        return fastBranchesByWorktree.get(worktreePath) ?? null;
+      const fast = yield* readLinkedBranchFast(worktreePath);
+      fastBranchesByWorktree.set(worktreePath, fast);
+      return fast;
+    });
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+      const thread = candidates[candidateIndex]!;
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
       if (!worktreeCleanupEnabled(settings) || isWslSharePath(thread.worktreePath!)) continue;
       const worktreePath = path.resolve(thread.worktreePath!);
@@ -2408,10 +3005,14 @@ const make = Effect.gen(function* () {
           mergedHead?: string,
         ) {
           const blocked = Effect.fnUntraced(function* (fresh: boolean) {
+            if ((yield* worktreePathReason(checkoutPath)) !== null) return true;
+            // A lock asks Git to leave the worktree alone, and removal honors it.
+            const adminDir = fresh
+              ? yield* worktreeAdminDir(checkoutPath)
+              : (Option.getOrNull(yield* linkedAdminDir(checkoutPath)) ??
+                (yield* worktreeAdminDir(checkoutPath)));
             return (
-              (yield* worktreePathReason(checkoutPath)) !== null ||
-              // A lock asks Git to leave the worktree alone, and removal honors it.
-              (yield* fs.exists(path.join(yield* worktreeAdminDir(checkoutPath), "locked"))) ||
+              (yield* fs.exists(path.join(adminDir, "locked"))) ||
               (yield* blockedSinceCheck(fresh)) !== null ||
               (yield* settingsChangedSinceCheck)
             );
@@ -2652,59 +3253,73 @@ const make = Effect.gen(function* () {
         // Moving a project breaks its worktrees' Git link, which would read as a changed branch.
         if (!eligible && !(yield* fs.exists(path.resolve(project.workspaceRoot))))
           return keep("project folder is missing");
-        const inspected = yield* inspectBranch(worktreePath, thread.branch, {
-          readHistory: !eligible,
-        });
-        const history = typeof inspected === "object" ? inspected : null;
-        const changed = history === null ? inspected : false;
-        if (changed === "unborn") return keep("branch ref is missing");
-        // Only the merge rule can show that a detached commit on no branch survives removal.
-        const detached = changed === "detached" && !eligible && settings.worktreeOnMerge;
+        const fastBranch =
+          !eligible && thread.branch !== null ? yield* readFastBranchCached(worktreePath) : null;
+        let useFastBranch = fastBranch !== null && fastBranch.name === thread.branch;
+        let fastBorn = false;
+        if (useFastBranch) {
+          fastBorn = yield* fs
+            .exists(path.join(fastBranch!.commonDir, fastBranch!.ref))
+            .pipe(Effect.orElseSucceed(() => false));
+        }
+        let changed: boolean | "detached" | "unborn" = false;
+        let detached = false;
         const keepChanged = Effect.gen(function* () {
           // A deleted owner cannot follow, so its remaining subagents stay on its branch.
           if (!deleted) yield* followBranch(worktreePath);
           return keep("repository or branch changed");
         });
-        if (changed !== false && !detached) return yield* keepChanged;
+        const verifySlowBranch = Effect.fnUntraced(function* () {
+          changed = yield* inspectBranch(worktreePath, thread.branch);
+          if (changed === "unborn") return "unborn" as const;
+          // Only the merge rule can show that a detached commit on no branch survives removal.
+          detached = changed === "detached" && !eligible && settings.worktreeOnMerge;
+          if (changed !== false && !detached) return "changed" as const;
+          return "ok" as const;
+        });
+        if (!useFastBranch) {
+          const branchStatus = yield* verifySlowBranch();
+          if (branchStatus === "unborn") return keep("branch ref is missing");
+          if (branchStatus === "changed") return yield* keepChanged;
+        }
         const keepNotDue = (reason: string) =>
           detached ? keepChanged : Effect.sync(() => keep(reason));
-        const head = history ?? (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" }));
+        // Before taking an early keep return on a fast-inspected branch whose loose ref wasn't
+        // seen on disk, verify it isn't unborn so unborn branches keep their original reason.
+        const keepNotDueOrUnborn = Effect.fnUntraced(function* (reason: string) {
+          if (useFastBranch && !fastBorn) {
+            const branchStatus = yield* verifySlowBranch();
+            if (branchStatus === "unborn") return keep("branch ref is missing");
+            if (branchStatus === "changed") return yield* keepChanged;
+          }
+          return yield* keepNotDue(reason);
+        });
+        let head: { readonly commitSha: string } | null = useFastBranch
+          ? null
+          : yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
         let trackedHeads: ReadonlyMap<string, string> | null = null;
         if (!eligible) {
           const repositoryCwd = path.resolve(project.workspaceRoot);
-          const remotes = yield* git.execute({
-            operation: "StorageCleanup.listRemotes",
-            cwd: repositoryCwd,
-            args: ["remote"],
-          });
-          const remote =
-            remotes.stdout.trim() === ""
-              ? null
-              : yield* git.resolvePrimaryRemoteName(repositoryCwd);
+          const remote = yield* getRepoPrimaryRemote(repositoryCwd);
           let branch: string | null | undefined;
           let defaultRef: string;
           // The project checkout has nothing of its own to ship and no pull request to wait for.
           let trackedPullRequests = false;
           if (remote === null) {
             if (!unchangedApplies)
-              return yield* keepNotDue(
+              return yield* keepNotDueOrUnborn(
                 settings.worktreeUnchanged
                   ? notDueReason
                   : "no remote is configured for merged-worktree cleanup",
               );
-            const projectHead = yield* git.execute({
-              operation: "StorageCleanup.resolveProjectBranch",
-              cwd: repositoryCwd,
-              args: ["symbolic-ref", "--quiet", "HEAD"],
-              allowNonZeroExit: true,
-            });
-            if (projectHead.exitCode !== 0)
-              return yield* keepNotDue("project branch is unavailable");
-            defaultRef = trimAsciiWhitespace(projectHead.stdout);
-            branch = defaultRef.slice("refs/heads/".length);
+            const projectHead = yield* getRepoProjectHead(repositoryCwd);
+            if (projectHead === null)
+              return yield* keepNotDueOrUnborn("project branch is unavailable");
+            defaultRef = projectHead.defaultRef;
+            branch = projectHead.branch;
           } else {
             branch = yield* resolveDefaultBranch(repositoryCwd, remote);
-            if (branch === null) return yield* keepNotDue("default branch is unavailable");
+            if (branch === null) return yield* keepNotDueOrUnborn("default branch is unavailable");
             defaultRef = `refs/remotes/${remote}/${branch}`;
             const refreshed =
               refreshedDefaultRefs.get(repositoryCwd) ??
@@ -2721,18 +3336,92 @@ const make = Effect.gen(function* () {
               refreshed.set(defaultRef, refresh);
               refreshedDefaultRefs.set(repositoryCwd, refreshed);
             }
+            if (Exit.isFailure(refresh) && useFastBranch && !fastBorn) {
+              const branchStatus = yield* verifySlowBranch();
+              if (branchStatus === "unborn") return keep("branch ref is missing");
+              if (branchStatus === "changed") return yield* keepChanged;
+            }
             yield* refresh;
           }
-          const base = yield* git.resolveCommit({
-            cwd: worktreePath,
-            revision: defaultRef,
-          });
-          const integrated = yield* branchIntegrated(
-            worktreePath,
-            head.commitSha,
-            base.commitSha,
-            history?.throughMerge,
-          );
+          const repoCommonDir = yield* getRepoCommonDir(repositoryCwd);
+          const sameRepo =
+            useFastBranch && repoCommonDir !== null && fastBranch!.commonDir === repoCommonDir;
+          const base = sameRepo
+            ? yield* getRepoBaseCommit(repositoryCwd, defaultRef)
+            : yield* git.resolveCommit({
+                cwd: worktreePath,
+                revision: defaultRef,
+              });
+          let batchIntegrated: boolean | undefined;
+          let skipAncestorCheck = false;
+          let cacheKey: { readonly commonDir: string; readonly isShallow: boolean } | undefined;
+          if (sameRepo) {
+            const batchKey = `${repoCommonDir}\0${base.commitSha}`;
+            let batch = repoBatches.get(batchKey);
+            if (batch === undefined) {
+              // Gather sibling worktrees in the same repository so one batched pass resolves them.
+              const batchRefs = [fastBranch!.ref];
+              for (let j = candidateIndex + 1; j < candidates.length; j++) {
+                const sibling = candidates[j]!;
+                if (sibling.branch === null || sibling.worktreePath === null) continue;
+                const siblingProject =
+                  "workspaceRoot" in sibling
+                    ? { workspaceRoot: sibling.workspaceRoot }
+                    : projectsById.get(sibling.projectId);
+                if (
+                  siblingProject === undefined ||
+                  path.resolve(siblingProject.workspaceRoot) !== repositoryCwd
+                )
+                  continue;
+                const siblingSettings = resolveWorktreeCleanup(serverSettings, sibling.projectId);
+                if (
+                  !worktreeCleanupEnabled(siblingSettings) ||
+                  (!siblingSettings.worktreeUnchanged && !siblingSettings.worktreeOnMerge) ||
+                  isWslSharePath(sibling.worktreePath)
+                )
+                  continue;
+                const siblingFast = yield* readFastBranchCached(path.resolve(sibling.worktreePath));
+                if (
+                  siblingFast !== null &&
+                  siblingFast.commonDir === repoCommonDir &&
+                  siblingFast.name === sibling.branch
+                ) {
+                  batchRefs.push(siblingFast.ref);
+                }
+              }
+              batch = yield* evaluateRepoBranches(
+                repositoryCwd,
+                repoCommonDir,
+                base.commitSha,
+                batchRefs,
+              );
+              repoBatches.set(batchKey, batch);
+            }
+            const resolvedHeadSha = batch.refToSha.get(fastBranch!.ref);
+            if (resolvedHeadSha !== undefined) {
+              head = { commitSha: resolvedHeadSha };
+              batchIntegrated = batch.integratedBySha.get(resolvedHeadSha);
+              skipAncestorCheck = batch.knownDiverged.has(resolvedHeadSha);
+              cacheKey = { commonDir: repoCommonDir, isShallow: batch.isShallow };
+            } else {
+              useFastBranch = false;
+              const branchStatus = yield* verifySlowBranch();
+              if (branchStatus === "unborn") return keep("branch ref is missing");
+              if (branchStatus === "changed") return yield* keepChanged;
+              head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
+            }
+          } else if (head === null) {
+            const branchStatus = yield* verifySlowBranch();
+            if (branchStatus === "unborn") return keep("branch ref is missing");
+            if (branchStatus === "changed") return yield* keepChanged;
+            head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
+          }
+          const integrated =
+            batchIntegrated ??
+            (yield* branchIntegratedFallback(worktreePath, head.commitSha, base.commitSha, {
+              skipAncestorCheck,
+              ...(cacheKey === undefined ? {} : { cacheKey }),
+            }));
           eligible = !detached && integrated && unchangedApplies;
           if (eligible)
             removalReason =
@@ -2878,6 +3567,7 @@ const make = Effect.gen(function* () {
             );
         }
         if (!eligible) return yield* keepNotDue(notDueReason);
+        if (head === null) head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
         const mergedHead = detached ? head.commitSha : undefined;
         if (taskFolder !== null)
           return yield* removeTaskFolder(taskFolder, head.commitSha, mergedHead, trackedHeads);
