@@ -1,3 +1,9 @@
+import {
+  delegationEntry,
+  readDelegationModelSheet,
+  selectDelegationModel,
+  validateDelegationModelChoice,
+} from "./delegationModelPolicy.ts";
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 
 import {
@@ -3729,6 +3735,27 @@ const make = Effect.gen(function* () {
         input.target === undefined
           ? undefined
           : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
+      const modelPolicy = yield* Effect.tryPromise({
+        try: async () => {
+          const sheet =
+            input.modelRole || input.target?.model ? await readDelegationModelSheet() : undefined;
+          validateDelegationModelChoice({
+            hasSheet: sheet !== undefined,
+            modelRole: input.modelRole,
+            modelOverrideReason: input.modelOverrideReason,
+            explicitModel: input.target?.model !== undefined,
+            remote: environmentId !== undefined,
+          });
+          if (input.modelRole && input.target !== undefined) {
+            throw new Error("Omit target when using modelRole.");
+          }
+          return input.modelRole && sheet !== undefined
+            ? delegationEntry(sheet, input.modelRole, input.modelRoleIndex ?? 0)
+            : undefined;
+        },
+        catch: (error) =>
+          failure("invalid_request", error instanceof Error ? error.message : String(error)),
+      });
       if (input.target !== undefined && environmentId !== undefined) {
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
@@ -3773,11 +3800,38 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const cwd = yield* parentWorkspaceCwd(parent);
+      let requestedTarget = input.target;
+      if (modelPolicy) {
+        const provider = withWorkspaceModels(providers, cwd).find(
+          (candidate) => candidate.instanceId === modelPolicy.provider,
+        );
+        if (!provider) {
+          return yield* failure(
+            "provider_unavailable",
+            `No configured provider instance ${modelPolicy.provider}.`,
+          );
+        }
+        const model = yield* Effect.try({
+          try: () =>
+            selectDelegationModel(
+              modelPolicy.model,
+              provider.models.map(({ slug }) => slug),
+            ),
+          catch: (error) =>
+            failure("model_unavailable", error instanceof Error ? error.message : String(error)),
+        });
+        requestedTarget = {
+          providerInstanceId: provider.instanceId,
+          model,
+          options: modelPolicy.options,
+        };
+      }
       const target = yield* resolveTargetRechecking({
         parent,
-        target: input.target,
+        target: requestedTarget,
         providers,
-        cwd: yield* parentWorkspaceCwd(parent),
+        cwd,
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
         skipAgentModeRefusal: isRetryOfAcceptedDelegation,
         skipAdvertisedModelCheck: isRetryOfAcceptedDelegation,

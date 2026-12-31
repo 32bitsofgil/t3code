@@ -202,6 +202,22 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   target: Schema.optional(
     Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
   ),
+  modelRole: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description: "Resolve this configured t3-pstack model sheet role on the server. Omit target.",
+    }),
+  ),
+  modelRoleIndex: Schema.optional(
+    Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).annotate({
+      description: "Zero-based configured seat or fallback index. Defaults to 0.",
+    }),
+  ),
+  modelOverrideReason: Schema.optional(
+    TrimmedNonEmptyString.annotate({
+      description:
+        "Reason for an intentionally selected exact model outside the sheet. Use only for an explicit override.",
+    }),
+  ),
   title: Schema.optional(OrchestratorMcpTitle),
   role: Schema.optional(OrchestratorMcpTaskRole),
   isolation: Schema.optional(
